@@ -42,6 +42,11 @@ extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
 }
 
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY) && !defined(kmem_free)
+// xnu-12377 gates kmem_free behind !XNU_KERNEL_PRIVATE in <vm/vm_kern.h>.
+extern "C" void kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size);
+#endif
+
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 #include "verified_root.h"
 extern "C" {

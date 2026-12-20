@@ -396,6 +396,25 @@ void testSmmu500() {
   s.regs[(kSmmuSmrBase + 4 * 5) / 4] = (0x00ffU << 16) | 0x0000U;
   s.regs[(kSmmuS2crBase + 4 * 5) / 4] = kSmmuS2crExidValid | kSmmuS2crTypeTrans | 2U;
   assert(inspectSmmuStream(io, kNvmeStreamId).action == SmmuStreamAction::ConflictAmbiguous);
+
+  // EXIDS=1 in IDR0 with EXIDENABLE=0 in sCR0 MUST use legacy SMR[31] matching (not S2CR.EXIDVALID).
+  FakeSmmu legacy;
+  SmmuIo lio = {&legacy, sizeof(legacy.regs), fakeRead32, fakeWrite32, fakeBarrier};
+  legacy.regs[kSmmuIdr0 / 4] = kSmmuIdr0Sms | kSmmuIdr0Exids | (15U << 9) | 16U;
+  legacy.regs[kSmmuScr0 / 4] = kSmmuScr0Usfcfg | kSmmuScr0Gfre | kSmmuScr0Gfie; // EXIDENABLE=0
+  // Slot 0: EXIDVALID=1 in S2CR, SMR[31]=0 -> must be ignored (invalid in legacy mode).
+  legacy.regs[(kSmmuSmrBase + 0) / 4] = kNvmeStreamId;
+  legacy.regs[(kSmmuS2crBase + 0) / 4] = kSmmuS2crExidValid | kSmmuS2crTypeBypass;
+  assert(inspectSmmuStream(lio, kNvmeStreamId).action == SmmuStreamAction::UnmatchedFault);
+  // Slot 2: SMR[31]=1, EXIDVALID=0 -> valid translation entry in legacy mode.
+  legacy.regs[(kSmmuSmrBase + 8) / 4] = kSmmuSmrValid | kNvmeStreamId;
+  legacy.regs[(kSmmuS2crBase + 8) / 4] = kSmmuS2crTypeTrans | 5U;
+  SmmuStreamReport lrep = inspectSmmuStream(lio, kNvmeStreamId);
+  assert(lrep.action == SmmuStreamAction::NeedsTranslation && lrep.exids == 0U && lrep.matchedSlot == 2U);
+  assert(configureSmmuStreamBypass(lio, kNvmeStreamId, &lrep) == Status::Ok);
+  assert(lrep.action == SmmuStreamAction::MatchedBypass);
+  assert(legacy.regs[(kSmmuSmrBase + 8) / 4] == (kSmmuSmrValid | kNvmeStreamId));
+  assert(legacy.regs[(kSmmuS2crBase + 8) / 4] == kSmmuS2crTypeBypass);
   printf("PASS: testSmmu500\n");
 }
 

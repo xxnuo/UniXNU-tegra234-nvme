@@ -233,6 +233,7 @@ class TegraNvmeController : public IOService {
   bool setupQueue(QueueState &q, uint16_t qid, uint16_t depth);
   void freeQueue(QueueState &q);
   bool waitReady(bool wantReady, uint32_t limitMs);
+  void quiesceLocked();
   bool submitAndPollLocked(QueueState &q, const Sqe &sqe, Cqe *outCqe);
   bool submitReadRawForGptInitLocked(uint64_t absLba, uint32_t count, void *dst);
   bool submitIoLbaLocked(bool isWrite, bool fua, uint64_t absLba, uint32_t count,
@@ -473,6 +474,18 @@ bool TegraNvmeController::waitReady(bool wantReady, uint32_t limitMs) {
   }
 }
 
+void TegraNvmeController::quiesceLocked() {
+  online = false;
+  storeOpen = false;
+  tegra_nvme_ready = 0;
+  if (!regs) return;
+  const uint32_t cc = readReg32(kRegCc);
+  if (cc & kCcEn) {
+    writeReg32(kRegCc, cc & ~kCcEn);
+    (void)waitReady(false, timeoutMs);
+  }
+}
+
 bool TegraNvmeController::submitAndPollLocked(QueueState &q, const Sqe &sqe, Cqe *outCqe) {
   const uint16_t tail = q.sqTail;
   Sqe *slot = reinterpret_cast<Sqe *>(q.sqVirt) + tail;
@@ -498,11 +511,7 @@ bool TegraNvmeController::submitAndPollLocked(QueueState &q, const Sqe &sqe, Cqe
     }
     if (mach_absolute_time() >= deadline) {
       // Quiesce controller on timeout so a late completion cannot desynchronize queue state.
-      online = false;
-      storeOpen = false;
-      tegra_nvme_ready = 0;
-      writeReg32(kRegCc, 0U);
-      (void)waitReady(false, timeoutMs);
+      quiesceLocked();
       return false;
     }
 #if defined(__aarch64__)
@@ -822,11 +831,7 @@ bool TegraNvmeController::submitBatchReadLocked(const NativeUfsStoreRun *runs, u
       }
       if (timedOut) {
         // Quiesce controller before releasing descriptors so late DMA cannot hit freed memory.
-        online = false;
-        storeOpen = false;
-        tegra_nvme_ready = 0;
-        writeReg32(kRegCc, 0U);
-        (void)waitReady(false, timeoutMs);
+        quiesceLocked();
       }
       bool batchOk = !timedOut;
       for (uint32_t i = 0; i < posted; ++i) {
@@ -919,6 +924,7 @@ bool TegraNvmeController::initController() {
   const uint32_t maxQ = capMqes(cap);
   const uint16_t aDepth = static_cast<uint16_t>(maxQ < kAdminQueueDepth ? maxQ : kAdminQueueDepth);
   const uint16_t iDepth = static_cast<uint16_t>(maxQ < kIoQueueDepth ? maxQ : kIoQueueDepth);
+  if (aDepth < 2U || iDepth < 2U) return false;
   if (!setupQueue(adminQ, 0, aDepth) || !setupQueue(ioQ, 1, iDepth)) return false;
 
   writeReg32(kRegIntms, 0xffffffffU);
@@ -928,7 +934,10 @@ bool TegraNvmeController::initController() {
   const uint32_t cc = kCcEn | kCcCssNvm | (0U << kCcMpsShift) | kCcAmsRr | kCcShnNone |
                       (6U << kCcIosqesShift) | (4U << kCcIocqesShift);
   writeReg32(kRegCc, cc);
-  if (!waitReady(true, timeoutMs)) return false;
+  if (!waitReady(true, timeoutMs)) {
+    quiesceLocked();
+    return false;
+  }
 
   // Identify Controller (CNS=1) for MDTS.
   Sqe sqe = {};
@@ -936,6 +945,7 @@ bool TegraNvmeController::initController() {
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
   if (!encodeAdminIdentifySqe(adminQ.nextCid++, 0, 1, scratchPhys, &sqe) ||
       !submitAndPollLocked(adminQ, sqe, &cqe)) {
+    quiesceLocked();
     return false;
   }
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
@@ -946,23 +956,29 @@ bool TegraNvmeController::initController() {
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
   if (!encodeAdminIdentifySqe(adminQ.nextCid++, nsid, 0, scratchPhys, &sqe) ||
       !submitAndPollLocked(adminQ, sqe, &cqe)) {
+    quiesceLocked();
     return false;
   }
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
   totalDiskLbas = readLe64(scratchVirt + 0);
   const uint8_t flbas = scratchVirt[26] & 0x0fU;
   const uint8_t lbads = scratchVirt[128U + size_t(flbas) * 4U + 2U];
-  if (lbads != 9U && lbads != 12U) return false; // 512 B or 4096 B only
+  if (lbads != 9U && lbads != 12U) {
+    quiesceLocked();
+    return false; // 512 B or 4096 B only
+  }
   lbaBytes = 1U << lbads;
   tegra_nvme_lba_bytes = lbaBytes;
 
   // Create polling I/O CQ and SQ (qid=1).
   if (!encodeCreateIoCqSqe(adminQ.nextCid++, 1, ioQ.depth, ioQ.cqPhys, &sqe) ||
       !submitAndPollLocked(adminQ, sqe, &cqe)) {
+    quiesceLocked();
     return false;
   }
   if (!encodeCreateIoSqSqe(adminQ.nextCid++, 1, 1, ioQ.depth, ioQ.sqPhys, &sqe) ||
       !submitAndPollLocked(adminQ, sqe, &cqe)) {
+    quiesceLocked();
     return false;
   }
   return true;
@@ -1084,6 +1100,7 @@ bool TegraNvmeController::start(IOService *provider) {
 
   IOLockLock(ioLock);
   const bool ok = initController() && discoverGptAndFence() && loadManifest();
+  if (!ok) quiesceLocked();
   IOLockUnlock(ioLock);
   if (!ok) return false;
 
@@ -1109,12 +1126,16 @@ void TegraNvmeController::stop(IOService *provider) {
       }
     }
     if (regs) {
-      writeReg32(kRegCc, kCcShnNormal);
-      uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-      while ((readReg32(kRegCsts) & kCstsShstMask) != kCstsShstComplete &&
-             mach_absolute_time() < deadline) {
-        IODelay(100);
+      const uint32_t cc = readReg32(kRegCc);
+      if (cc & kCcEn) {
+        // NVMe 1.4 Section 7.6.2: keep CC.EN set while requesting normal shutdown (SHN=01b).
+        writeReg32(kRegCc, (cc & ~kCcShnMask) | kCcShnNormal);
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        while ((readReg32(kRegCsts) & kCstsShstMask) != kCstsShstComplete &&
+               mach_absolute_time() < deadline) {
+          IODelay(100);
+        }
       }
     }
     IOLockUnlock(ioLock);
@@ -1123,6 +1144,12 @@ void TegraNvmeController::stop(IOService *provider) {
 }
 
 void TegraNvmeController::free() {
+  if (regs) {
+    if (ioLock) IOLockLock(ioLock);
+    // Ensure controller DMA is halted before freeing queue, PRP, scratch, or bounce buffers.
+    quiesceLocked();
+    if (ioLock) IOLockUnlock(ioLock);
+  }
   freeQueue(ioQ);
   freeQueue(adminQ);
   OSSafeReleaseNULL(bounceDesc);

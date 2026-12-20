@@ -6,9 +6,10 @@
 // no NativeDpuBackendOps table is registered; NativeLegacyDisplay falls back to
 // CPU/GOP copies automatically.
 //
-// All IOSurface field offsets and IOAV/IOMobileFramebufferLegacy private symbols
-// are resolved by scripts/build-orin-gop-display.py against the exact
-// macos-27.3-26C5035r prelinked candidate (never hardcoded here).
+// Optional board ABI hooks: scripts/build-orin-gop-display.py emits hidden weak
+// defaults (OrinDisplayDefaults.cpp) matching build-sheng-source-storage.py so
+// static XNU kernel linking never leaves weak imports undefined; a board-specific
+// 26C5035r binding generator supplies strong definitions when enabled.
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>

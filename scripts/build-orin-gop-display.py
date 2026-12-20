@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,45 @@ def load_helper(name, path):
     return module
 
 
+def emit_weak_defaults(source):
+    """Generate hidden weak definitions for weak_import functions in OrinDisplayProbe.cpp.
+
+    Static XNU kernel linking cannot leave weak imports undefined; strong
+    26C5035r binding objects override these defaults when linked.
+    """
+    text = source.read_text()
+    # Collapse comments and match full (possibly multi-line) weak_import declarations.
+    no_comments = re.sub(r'//.*', '', text)
+    decls = []
+    for match in re.finditer(r'([^;{}]+?)\s*__attribute__\(\(weak_import\)\)\s*;', no_comments):
+        decl = ' '.join(match.group(1).split())
+        call = re.match(r'^(.*?[\s*])([A-Za-z_]\w*)\s*\((.*)\)$', decl)
+        if not call:
+            continue
+        ret = call.group(1).strip()
+        compact_ret = ret.replace(' ', '')
+        if ret == 'void':
+            body = ''
+        elif ret == 'IOReturn':
+            body = ' return kIOReturnUnsupported;'
+        elif compact_ret.endswith('*'):
+            body = ' return nullptr;'
+        else:
+            body = ' return 0;'
+        decls.append(f'__attribute__((weak, visibility("hidden"))) {decl} {{{body} }}')
+    header = (
+        '// Generated weak defaults for OrinDisplayProbe.cpp; do not edit.\n'
+        '#include <IOKit/IOLib.h>\n'
+        '#include <IOKit/IOMemoryDescriptor.h>\n'
+        '#include <IOKit/IOService.h>\n'
+        '#include <libkern/c++/OSArray.h>\n'
+        '#include <libkern/c++/OSDictionary.h>\n'
+        '#include <libkern/c++/OSSet.h>\n'
+        'extern "C" {\n'
+    )
+    return header + '\n'.join(decls) + '\n}\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, default=DEFAULT_UNIXNU, help='Path to UniXNU checkout')
@@ -66,7 +106,11 @@ def main():
         missing = [str(p) for p in required_files if not p.is_file()]
         if missing:
             parser.error('missing GopFramebuffer inputs:\n  ' + '\n  '.join(missing))
-        print(f'Orin GOP display inputs PASS ({len(required_files)} files verified)')
+        defaults = emit_weak_defaults(probe_src)
+        count = defaults.count('__attribute__((weak, visibility("hidden")))')
+        if count != 15:
+            parser.error(f'expected 15 weak defaults from OrinDisplayProbe.cpp, got {count}')
+        print(f'Orin GOP display inputs PASS ({len(required_files)} files verified; {count} weak defaults emitted)')
         return
 
     if not args.candidate or not args.candidate.is_file():
@@ -94,6 +138,8 @@ def main():
 
     out = tree / 'build/native-legacy-display'
     out.mkdir(parents=True, exist_ok=True)
+    defaults_src = out / 'OrinDisplayDefaults.cpp'
+    defaults_src.write_text(emit_weak_defaults(probe_src))
     obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     record = json.loads((obj / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 
@@ -105,6 +151,7 @@ def main():
     flags = ['-DNATIVE_LEGACY_MACOS=1']
     sources = [
         probe_src,
+        defaults_src,
         gop_dir / 'NativeLegacyDisplay.cpp',
         gop_dir / 'NativeGOPPresenter.cpp',
     ]

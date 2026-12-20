@@ -64,6 +64,7 @@ static constexpr uint32_t kCcMpsShift = 7U;      // 2^(12 + MPS)
 static constexpr uint32_t kCcAmsRr = 0U << 11;
 static constexpr uint32_t kCcShnNone = 0U << 14;
 static constexpr uint32_t kCcShnNormal = 1U << 14;
+static constexpr uint32_t kCcShnMask = 3U << 14;
 static constexpr uint32_t kCcIosqesShift = 16U;  // 6 -> 64 B SQE
 static constexpr uint32_t kCcIocqesShift = 20U;  // 4 -> 16 B CQE
 
@@ -512,21 +513,25 @@ struct SmmuStreamReport {
   bool hasFreeSlot;
 };
 
-inline bool smmuSlotValid(uint32_t idr0, uint32_t smr, uint32_t s2cr) {
-  return (idr0 & kSmmuIdr0Exids) ? ((s2cr & kSmmuS2crExidValid) != 0U)
-                                : ((smr & kSmmuSmrValid) != 0U);
+inline bool smmuExidsActive(uint32_t idr0, uint32_t scr0) {
+  return (idr0 & kSmmuIdr0Exids) != 0U && (scr0 & kSmmuScr0ExidEnable) != 0U;
 }
 
-inline uint32_t smmuSidMask(uint32_t idr0) {
-  if (idr0 & kSmmuIdr0Exids) return 0xffffU;
+inline bool smmuSlotValid(uint32_t idr0, uint32_t scr0, uint32_t smr, uint32_t s2cr) {
+  return smmuExidsActive(idr0, scr0) ? ((s2cr & kSmmuS2crExidValid) != 0U)
+                                     : ((smr & kSmmuSmrValid) != 0U);
+}
+
+inline uint32_t smmuSidMask(uint32_t idr0, uint32_t scr0) {
+  if (smmuExidsActive(idr0, scr0)) return 0xffffU;
   const uint32_t bits = (idr0 >> 9) & 0xfU;
   return (bits >= 16U) ? 0xffffU : ((1U << bits) - 1U);
 }
 
-inline bool smmuSmrMatches(uint32_t idr0, uint32_t smr, uint16_t streamId) {
-  const uint32_t sidMask = smmuSidMask(idr0);
+inline bool smmuSmrMatches(uint32_t idr0, uint32_t scr0, uint32_t smr, uint16_t streamId) {
+  const uint32_t sidMask = smmuSidMask(idr0, scr0);
   const uint32_t id = smr & 0xffffU;
-  const uint32_t mask = (smr >> 16) & ((idr0 & kSmmuIdr0Exids) ? 0xffffU : 0x7fffU);
+  const uint32_t mask = (smr >> 16) & (smmuExidsActive(idr0, scr0) ? 0xffffU : 0x7fffU);
   return ((uint32_t(streamId) ^ id) & ~mask & sidMask) == 0U;
 }
 
@@ -541,7 +546,7 @@ inline SmmuStreamReport inspectSmmuStream(const SmmuIo &io, uint16_t streamId) {
     return rep;
   }
   rep.numSmrg = rep.idr0 & 0xffU;
-  rep.exids = (rep.idr0 & kSmmuIdr0Exids) ? 1U : 0U;
+  rep.exids = smmuExidsActive(rep.idr0, rep.scr0) ? 1U : 0U;
   if (rep.scr0 & kSmmuScr0ClientPd) {
     rep.action = SmmuStreamAction::GlobalBypass;
     return rep;
@@ -555,7 +560,7 @@ inline SmmuStreamReport inspectSmmuStream(const SmmuIo &io, uint16_t streamId) {
     rep.action = SmmuStreamAction::FaultPending;
     return rep;
   }
-  const uint32_t sidMask = smmuSidMask(rep.idr0);
+  const uint32_t sidMask = smmuSidMask(rep.idr0, rep.scr0);
   if ((uint32_t(streamId) & ~sidMask) != 0U) {
     rep.action = SmmuStreamAction::Unsupported;
     return rep;
@@ -567,14 +572,14 @@ inline SmmuStreamReport inspectSmmuStream(const SmmuIo &io, uint16_t streamId) {
       rep.action = SmmuStreamAction::IoError;
       return rep;
     }
-    if (!smmuSlotValid(rep.idr0, smr, s2cr)) {
+    if (!smmuSlotValid(rep.idr0, rep.scr0, smr, s2cr)) {
       if (!rep.hasFreeSlot) {
         rep.hasFreeSlot = true;
         rep.firstFreeSlot = slot;
       }
       continue;
     }
-    if (smmuSmrMatches(rep.idr0, smr, streamId)) {
+    if (smmuSmrMatches(rep.idr0, rep.scr0, smr, streamId)) {
       if (rep.matchCount == 0U) {
         rep.matchedSlot = slot;
         rep.smr = smr;
@@ -623,7 +628,7 @@ inline Status configureSmmuStreamBypass(const SmmuIo &io, uint16_t streamId, Smm
   // Refuse to clobber a shared masked SMR entry that also matches other streams.
   if (out->matchCount == 1U) {
     const uint32_t mask = (out->smr >> 16) & (out->exids ? 0xffffU : 0x7fffU);
-    if ((mask & smmuSidMask(out->idr0)) != 0U) return Status::AmbiguousPartition;
+    if ((mask & smmuSidMask(out->idr0, out->scr0)) != 0U) return Status::AmbiguousPartition;
   }
   const uint32_t slot = (out->matchCount == 1U) ? out->matchedSlot : out->firstFreeSlot;
   if (out->matchCount == 0U && !out->hasFreeSlot) return Status::OutOfBounds;

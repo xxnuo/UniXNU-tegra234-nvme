@@ -18,6 +18,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
@@ -394,7 +395,7 @@ OSDefineMetaClassAndStructors(TegraNvmeWindowDevice, IOBlockStorageDevice)
 bool TegraNvmeWindowDevice::initWithWindow(TegraNvmeController *ctrl, const ShngRootEntry &win,
                                            vm_offset_t storage, vm_size_t storageBytes,
                                            uint64_t envelopeBytes, const void *viewPtr) {
-  if (!ctrl || !IOBlockStorageDevice::init()) return false;
+  if (!ctrl || !IOBlockStorageDevice::init(nullptr)) return false;
   controller = ctrl;
   entry = win;
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
@@ -470,7 +471,7 @@ void TegraNvmeWindowDevice::stop(IOService *provider) {
 }
 
 void TegraNvmeWindowDevice::free() {
-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
   if (verifiedStorage && verifiedStorageBytes) {
     kmem_free(kernel_map, verifiedStorage, verifiedStorageBytes);
     verifiedStorage = 0;
@@ -1391,7 +1392,9 @@ void TegraNvmeController::publishWindows() {
 #endif
     TegraNvmeWindowDevice *dev = new TegraNvmeWindowDevice;
     if (!dev) {
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
       if (storage && storageBytes) kmem_free(kernel_map, storage, storageBytes);
+#endif
       continue;
     }
     if (!dev->initWithWindow(this, *win, storage, storageBytes, envelopeBytes, viewPtr) ||

@@ -130,7 +130,7 @@ enum class Status : uint32_t {
 
 // Explicit little-endian helpers (no unaligned accesses or aliasing UB).
 inline uint16_t readLe16(const uint8_t *p) {
-  return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+  return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8));
 }
 
 inline uint32_t readLe32(const uint8_t *p) {

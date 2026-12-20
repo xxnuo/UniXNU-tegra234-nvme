@@ -114,7 +114,7 @@ static void startLateRamBlock(IOService *provider) {
   if (!hasRamdiskSeed() || !provider) return;
   OSObject *obj = OSMetaClass::allocClassWithName("NativeRamBlock");
   IOService *ram = OSDynamicCast(IOService, obj);
-  if (ram && ram->init() && ram->attach(provider) && ram->start(provider)) {
+  if (ram && ram->init(nullptr) && ram->attach(provider) && ram->start(provider)) {
     kprintf("TegraSourceStorage: NativeRamBlock started\n");
     IOLog("TegraSourceStorage: NativeRamBlock started\n");
   } else {

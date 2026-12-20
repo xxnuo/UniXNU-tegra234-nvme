@@ -37,6 +37,10 @@
 #include <sys/types.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+#include <vm/vm_kern_xnu.h>
+#include <vm/vm_map_internal.h>
+#endif
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -1311,7 +1315,7 @@ bool TegraNvmeController::loadWindowVerificationLocked(const ShngRootEntry &win,
     IOFree(objBuf, kBounceBytes);
   }
 
-  if (vm_map_protect(kernel_map, storage, storage + allocBytes, VM_PROT_READ, TRUE) != KERN_SUCCESS) {
+  if (vm_map_protect(kernel_map, storage, storage + allocBytes, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
     kmem_free(kernel_map, storage, allocBytes);
     return false;
   }

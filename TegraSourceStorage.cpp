@@ -145,9 +145,27 @@ static void bootstrapWorker(void *context, wait_result_t) {
   }
 
   if (__atomic_exchange_n(&gLateInitDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
+    void *token = OSMetaClass::preModLoad("com.unixnu.TegraSourceStorage");
+    if (!token) {
+      kprintf("TegraSourceStorage: OSMetaClass::preModLoad failed\n");
+      IOLog("TegraSourceStorage: OSMetaClass::preModLoad failed\n");
+      tegra_source_storage_state = 3;
+      if (provider) provider->release();
+      thread_terminate(current_thread());
+      return;
+    }
     tegra_sub_i_ioblock();
     tegra_sub_i_nvme();
     tegra_sub_i_ramblock();
+    const OSReturn postRc = OSMetaClass::postModLoad(token);
+    if (postRc != kOSReturnSuccess) {
+      kprintf("TegraSourceStorage: OSMetaClass::postModLoad failed (rc=%d)\n", int(postRc));
+      IOLog("TegraSourceStorage: OSMetaClass::postModLoad failed (rc=%d)\n", int(postRc));
+      tegra_source_storage_state = 3;
+      if (provider) provider->release();
+      thread_terminate(current_thread());
+      return;
+    }
     kprintf("TegraSourceStorage: late storage metaclasses initialized (kext=%d)\n", int(loaded));
   }
 

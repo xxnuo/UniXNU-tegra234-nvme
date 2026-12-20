@@ -18,6 +18,22 @@ static constexpr uint64_t kNvmeBar0Size = 0x4000ULL;
 static constexpr uint16_t kPciVendorWd = 0x15b7U;
 static constexpr uint16_t kPciDeviceSn580 = 0x5041U;
 
+// Tegra234 PCIe C4 (pcie@14160000) APPL wrapper and Root Port DBI space.
+static constexpr uint64_t kPcieC4ApplBase = 0x14160000ULL;
+static constexpr uint64_t kPcieC4ApplSize = 0x1000ULL;
+static constexpr uint32_t kPcieApplPinmux = 0x0000U;
+static constexpr uint32_t kPcieApplCtrl = 0x0004U;
+static constexpr uint32_t kPcieApplDebug = 0x00d0U;
+static constexpr uint32_t kPcieApplPinmuxPexRst = 1U << 0; // 1 = PERST# deasserted (high)
+static constexpr uint32_t kPcieApplCtrlLtssmEn = 1U << 7;  // 1 = LTSSM enabled
+
+static constexpr uint64_t kPcieC4DbiBase = 0x36080000ULL;
+static constexpr uint64_t kPcieC4DbiSize = 0x1000ULL;
+static constexpr uint32_t kPcieDbiMemoryBaseOff = 0x0020U;
+static constexpr uint64_t kPcieC4MmioBusMin = 0x40000000ULL;
+static constexpr uint64_t kPcieC4MmioBusMax = 0x48000000ULL;
+static constexpr uint64_t kPcieC4MinCpuBar = 0x2000000000ULL;
+
 // SMMU-500 (nvidia,tegra234-smmu,nvidia,smmu-500) smmu_niso0 owning PCIe C4 NVMe.
 static constexpr uint64_t kSmmuNiso0Base = 0x12000000ULL;
 static constexpr uint16_t kNvmeStreamId = 0x13U;
@@ -1147,6 +1163,76 @@ inline Status openPersistentStoreSubFence(const ShngRootManifest &manifest,
   if (st != Status::Ok) return st;
   *outFirstAbsLba = outStoreFence->firstLba;
   return Status::Ok;
+}
+
+// Resolve persistent Data overlay mode:
+// tegra-data-persist > sheng-data-persist > tegra-nvme-store > default 2 when native-ufs-root=1.
+inline uint32_t resolveStoreMode(bool hasTegraPersist, uint32_t tegraPersist,
+                                 bool hasShengPersist, uint32_t shengPersist,
+                                 bool hasNvmeStore, uint32_t nvmeStore,
+                                 bool nativeUfsRoot) {
+  if (hasTegraPersist) return (tegraPersist <= 2U) ? tegraPersist : 0U;
+  if (hasShengPersist) return (shengPersist <= 2U) ? shengPersist : 0U;
+  if (hasNvmeStore) return (nvmeStore <= 2U) ? nvmeStore : 0U;
+  return nativeUfsRoot ? 2U : 0U;
+}
+
+// Verify PCIe C4 APPL wrapper indicates PERST# is deasserted and LTSSM is enabled.
+inline bool pcieC4ApplReady(uint32_t pinmux, uint32_t ctrl) {
+  if (pinmux == 0xffffffffU && ctrl == 0xffffffffU) return false;
+  return (pinmux & kPcieApplPinmuxPexRst) != 0U && (ctrl & kPcieApplCtrlLtssmEn) != 0U;
+}
+
+inline bool isValidNvmeCpuBar0(uint64_t bar0) {
+  return bar0 >= kPcieC4MinCpuBar && bar0 <= UINT64_MAX - kNvmeBar0Size &&
+         isAligned(bar0, kNvmePageSize);
+}
+
+// Translate PCI Type 1 Root Port DBI MEMORY_BASE (+0x20, low 16 bits) into CPU BAR0.
+inline bool translatePcieC4DbiMemoryBase(uint16_t memBaseU16, uint64_t *outCpuBar0) {
+  if (!outCpuBar0) return false;
+  *outCpuBar0 = 0;
+  const uint64_t busBase = uint64_t(memBaseU16 & 0xfff0U) << 16;
+  if (busBase < kPcieC4MmioBusMin || busBase >= kPcieC4MmioBusMax) return false;
+  const uint64_t offset = busBase - kPcieC4MmioBusMin;
+  if (offset > UINT64_MAX - kNvmeBar0Base) return false;
+  const uint64_t cpuBar0 = kNvmeBar0Base + offset;
+  if (!isValidNvmeCpuBar0(cpuBar0)) return false;
+  *outCpuBar0 = cpuBar0;
+  return true;
+}
+
+// Translate UniXNU little-endian ADT /arm-io/nvme reg (<QQ) through /arm-io ranges (<QQQ).
+inline bool translateAdtArmIoReg(const uint8_t *regBytes, size_t regLen,
+                                 const uint8_t *rangesBytes, size_t rangesLen,
+                                 uint64_t *outCpuBar0) {
+  if (!outCpuBar0 || !regBytes || regLen < 16U) return false;
+  *outCpuBar0 = 0;
+  const uint64_t childAddr = readLe64(regBytes);
+  const uint64_t size = readLe64(regBytes + 8);
+  if (size < kNvmeBar0Size) return false;
+  uint64_t cpuBar0 = 0;
+  if (rangesBytes && rangesLen > 0U) {
+    if ((rangesLen % 24U) != 0U) return false;
+    bool matched = false;
+    for (size_t off = 0; off < rangesLen; off += 24U) {
+      const uint64_t childBase = readLe64(rangesBytes + off);
+      const uint64_t parentBase = readLe64(rangesBytes + off + 8);
+      const uint64_t span = readLe64(rangesBytes + off + 16);
+      if (childAddr < childBase) continue;
+      const uint64_t rel = childAddr - childBase;
+      if (rel >= span || size > span - rel || rel > UINT64_MAX - parentBase) continue;
+      cpuBar0 = parentBase + rel;
+      matched = true;
+      break;
+    }
+    if (!matched) return false;
+  } else {
+    cpuBar0 = childAddr;
+  }
+  if (!isValidNvmeCpuBar0(cpuBar0)) return false;
+  *outCpuBar0 = cpuBar0;
+  return true;
 }
 
 } // namespace tegra_nvme

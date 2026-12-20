@@ -589,6 +589,65 @@ void testVrootBundleAndShngRootV2() {
   printf("PASS: testVrootBundleAndShngRootV2\n");
 }
 
+void testPcieC4GuardsAndBar0() {
+  // Store mode precedence: tegra-data-persist > sheng-data-persist > tegra-nvme-store > default 2 on root.
+  assert(resolveStoreMode(false, 0, false, 0, false, 0, true) == 2U);
+  assert(resolveStoreMode(false, 0, false, 0, false, 0, false) == 0U);
+  assert(resolveStoreMode(true, 0, true, 2, true, 2, true) == 0U);
+  assert(resolveStoreMode(true, 1, true, 2, true, 2, true) == 1U);
+  assert(resolveStoreMode(true, 9, true, 2, true, 2, true) == 0U);
+  assert(resolveStoreMode(false, 0, true, 2, false, 0, false) == 2U);
+  assert(resolveStoreMode(false, 0, true, 0, true, 2, true) == 0U);
+  assert(resolveStoreMode(false, 0, false, 0, true, 1, true) == 1U);
+
+  // APPL readiness guard: both PEX_RST (bit 0) and LTSSM_EN (bit 7) must be set, and not all-1s.
+  assert(!pcieC4ApplReady(0U, 0U));
+  assert(!pcieC4ApplReady(kPcieApplPinmuxPexRst, 0U));
+  assert(!pcieC4ApplReady(0U, kPcieApplCtrlLtssmEn));
+  assert(!pcieC4ApplReady(0xffffffffU, 0xffffffffU));
+  assert(pcieC4ApplReady(kPcieApplPinmuxPexRst, kPcieApplCtrlLtssmEn));
+  assert(pcieC4ApplReady(0x101U, 0x80U));
+
+  // DBI MEMORY_BASE (+0x20) translation inside [0x40000000, 0x48000000).
+  uint64_t bar0 = 0;
+  assert(translatePcieC4DbiMemoryBase(0x4000U, &bar0) && bar0 == 0x2428000000ULL);
+  assert(translatePcieC4DbiMemoryBase(0x400fU, &bar0) && bar0 == 0x2428000000ULL); // low nibble masked
+  assert(translatePcieC4DbiMemoryBase(0x4010U, &bar0) && bar0 == 0x2428100000ULL);
+  assert(translatePcieC4DbiMemoryBase(0x47f0U, &bar0) && bar0 == 0x242ff00000ULL);
+  assert(!translatePcieC4DbiMemoryBase(0x3ff0U, &bar0));
+  assert(!translatePcieC4DbiMemoryBase(0x4800U, &bar0));
+  assert(!translatePcieC4DbiMemoryBase(0x0000U, &bar0));
+  assert(!translatePcieC4DbiMemoryBase(0xffffU, &bar0));
+
+  // Valid CPU BAR0 checks.
+  assert(isValidNvmeCpuBar0(0x2428000000ULL));
+  assert(!isValidNvmeCpuBar0(0x1fff000000ULL));
+  assert(!isValidNvmeCpuBar0(0x2428000100ULL));
+  assert(!isValidNvmeCpuBar0(UINT64_MAX - 0x1000ULL));
+
+  // ADT /arm-io/nvme reg (<QQ) translation via /arm-io ranges (<QQQ).
+  uint8_t ranges[24] = {};
+  writeLe64(ranges + 0, 0ULL);
+  writeLe64(ranges + 8, 0x03000000ULL);
+  writeLe64(ranges + 16, 0x2426000000ULL);
+  uint8_t reg[16] = {};
+  writeLe64(reg + 0, 0x2425000000ULL);
+  writeLe64(reg + 8, 0x4000ULL);
+  assert(translateAdtArmIoReg(reg, sizeof(reg), ranges, sizeof(ranges), &bar0) && bar0 == 0x2428000000ULL);
+  // Without ranges, absolute reg passes.
+  writeLe64(reg + 0, 0x2428100000ULL);
+  assert(translateAdtArmIoReg(reg, sizeof(reg), nullptr, 0U, &bar0) && bar0 == 0x2428100000ULL);
+  // Out-of-span reg, truncated buffers, and too-small size rejected.
+  writeLe64(reg + 0, 0x2426000000ULL);
+  assert(!translateAdtArmIoReg(reg, sizeof(reg), ranges, sizeof(ranges), &bar0));
+  writeLe64(reg + 0, 0x2425000000ULL);
+  writeLe64(reg + 8, 0x1000ULL);
+  assert(!translateAdtArmIoReg(reg, sizeof(reg), ranges, sizeof(ranges), &bar0));
+  assert(!translateAdtArmIoReg(reg, 8U, ranges, sizeof(ranges), &bar0));
+  assert(!translateAdtArmIoReg(reg, sizeof(reg), ranges, 16U, &bar0));
+  printf("PASS: testPcieC4GuardsAndBar0\n");
+}
+
 } // namespace
 
 int main() {
@@ -598,6 +657,7 @@ int main() {
   testManifestAndStoreFence();
   testNvmeWireEncoders();
   testVrootBundleAndShngRootV2();
+  testPcieC4GuardsAndBar0();
   printf("ALL TESTS PASSED\n");
   return 0;
 }

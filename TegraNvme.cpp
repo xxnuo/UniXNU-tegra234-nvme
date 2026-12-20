@@ -193,6 +193,10 @@ unsigned native_ufs_store_gpt_check(void);
 
 volatile uint32_t tegra_nvme_ready = 0;
 volatile uint32_t tegra_nvme_smmu_action = 0xffU;
+volatile uint64_t tegra_nvme_bar0 = 0;
+volatile uint32_t tegra_nvme_appl_pinmux = 0;
+volatile uint32_t tegra_nvme_appl_ctrl = 0;
+volatile uint32_t tegra_nvme_appl_debug = 0;
 volatile uint32_t tegra_nvme_lba_bytes = 0;
 volatile uint64_t tegra_nvme_unixnu_first_lba = 0;
 volatile uint64_t tegra_nvme_unixnu_last_lba = 0;
@@ -230,6 +234,7 @@ class TegraNvmeController : public IOService {
   IOMemoryMap *barMap = nullptr;
   IOMemoryMap *smmuMap = nullptr;
   volatile uint8_t *regs = nullptr;
+  uint64_t bar0Base = kNvmeBar0Base;
   size_t barBytes = 0;
   uint64_t cap = 0;
   uint32_t dstrd = 0;
@@ -297,6 +302,8 @@ class TegraNvmeController : public IOService {
                                 bool isWrite, bool fua, void *buf, bool requireStoreFence);
   bool submitBatchReadLocked(const NativeUfsStoreRun *runs, uint32_t count);
   bool verifySmmu();
+  bool verifyPcieC4Ready();
+  bool resolveNvmeBar0(IOService *provider, uint64_t *outBar0, const char **outSource);
   bool initController();
   bool discoverGptAndFence();
   bool loadManifest();
@@ -1038,6 +1045,136 @@ bool TegraNvmeController::verifySmmu() {
   return false;
 }
 
+bool TegraNvmeController::verifyPcieC4Ready() {
+  IODeviceMemory *mem = IODeviceMemory::withRange(kPcieC4ApplBase, kPcieC4ApplSize);
+  if (!mem) {
+    NVME_LOG("failed to create APPL IODeviceMemory at 0x%llx\n", kPcieC4ApplBase);
+    return false;
+  }
+  IOMemoryMap *applMap = mem->map(kIOMapInhibitCache);
+  mem->release();
+  if (!applMap || !applMap->getVirtualAddress() || applMap->getLength() < kPcieC4ApplSize) {
+    OSSafeReleaseNULL(applMap);
+    NVME_LOG("failed to map APPL at 0x%llx\n", kPcieC4ApplBase);
+    return false;
+  }
+  volatile uint8_t *appl = reinterpret_cast<volatile uint8_t *>(applMap->getVirtualAddress());
+  const uint32_t pinmux = *reinterpret_cast<volatile uint32_t *>(appl + kPcieApplPinmux);
+  const uint32_t ctrl = *reinterpret_cast<volatile uint32_t *>(appl + kPcieApplCtrl);
+  const uint32_t dbg = *reinterpret_cast<volatile uint32_t *>(appl + kPcieApplDebug);
+  applMap->release();
+
+  tegra_nvme_appl_pinmux = pinmux;
+  tegra_nvme_appl_ctrl = ctrl;
+  tegra_nvme_appl_debug = dbg;
+  const bool ready = pcieC4ApplReady(pinmux, ctrl);
+  NVME_LOG("PCIe C4 APPL 0x%llx PINMUX=0x%x (PEX_RST=%u) CTRL=0x%x (LTSSM_EN=%u) DEBUG=0x%x ready=%u\n",
+           kPcieC4ApplBase, pinmux, (pinmux & kPcieApplPinmuxPexRst) ? 1U : 0U,
+           ctrl, (ctrl & kPcieApplCtrlLtssmEn) ? 1U : 0U, dbg, ready ? 1U : 0U);
+  if (!ready) {
+    NVME_LOG("aborting: PCIe C4 is held in reset or LTSSM disabled; refusing DBI/BAR0 access\n");
+    return false;
+  }
+  return true;
+}
+
+bool TegraNvmeController::resolveNvmeBar0(IOService *provider, uint64_t *outBar0, const char **outSource) {
+  if (!outBar0 || !outSource) return false;
+  *outBar0 = 0;
+  *outSource = "";
+
+  // 1. Explicit boot-arg override.
+  uint64_t argBar0 = 0;
+  if (PE_parse_boot_argn("tegra-nvme-bar0", &argBar0, sizeof(argBar0))) {
+    if (!isValidNvmeCpuBar0(argBar0)) {
+      NVME_LOG("rejecting invalid boot-arg tegra-nvme-bar0=0x%llx\n", argBar0);
+      return false;
+    }
+    *outBar0 = argBar0;
+    *outSource = "boot-arg";
+    return true;
+  }
+
+  // 2. /chosen/tegra-nvme-bar0 u64 handoff (if populated by DarwinBoot).
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    OSData *data = OSDynamicCast(OSData, chosen->getProperty("tegra-nvme-bar0"));
+    if (data && data->getLength() == sizeof(uint64_t)) {
+      const uint64_t val = readLe64(static_cast<const uint8_t *>(data->getBytesNoCopy()));
+      if (isValidNvmeCpuBar0(val)) {
+        chosen->release();
+        *outBar0 = val;
+        *outSource = "chosen";
+        return true;
+      }
+      NVME_LOG("ignoring invalid /chosen/tegra-nvme-bar0=0x%llx\n", val);
+    }
+    chosen->release();
+  }
+
+  // 3. /arm-io/nvme reg translated through /arm-io ranges (ADT little-endian).
+  IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+  IORegistryEntry *nvmeNode = IORegistryEntry::fromPath("/arm-io/nvme", gIODTPlane);
+  if (nvmeNode) {
+    OSData *reg = OSDynamicCast(OSData, nvmeNode->getProperty("reg"));
+    OSData *ranges = armIo ? OSDynamicCast(OSData, armIo->getProperty("ranges")) : nullptr;
+    uint64_t adtBar0 = 0;
+    if (reg && translateAdtArmIoReg(static_cast<const uint8_t *>(reg->getBytesNoCopy()), reg->getLength(),
+                                    ranges ? static_cast<const uint8_t *>(ranges->getBytesNoCopy()) : nullptr,
+                                    ranges ? ranges->getLength() : 0U, &adtBar0)) {
+      nvmeNode->release();
+      if (armIo) armIo->release();
+      *outBar0 = adtBar0;
+      *outSource = "adt";
+      return true;
+    }
+  }
+  OSSafeReleaseNULL(nvmeNode);
+  OSSafeReleaseNULL(armIo);
+
+  // 4. Provider device memory if already a high CPU BAR0 address.
+  if (provider) {
+    if (IODeviceMemory *provMem = provider->getDeviceMemoryWithIndex(0)) {
+      const uint64_t phys = provMem->getPhysicalAddress();
+      if (isValidNvmeCpuBar0(phys) && provMem->getLength() >= kNvmeBar0Size) {
+        *outBar0 = phys;
+        *outSource = "provider";
+        return true;
+      }
+    }
+  }
+
+  // 5. PCIe C4 Root Port DBI MEMORY_BASE (+0x20). Only safe after verifyPcieC4Ready() succeeded.
+  if (IODeviceMemory *dbiMem = IODeviceMemory::withRange(kPcieC4DbiBase, kPcieC4DbiSize)) {
+    IOMemoryMap *dbiMap = dbiMem->map(kIOMapInhibitCache);
+    dbiMem->release();
+    if (dbiMap && dbiMap->getVirtualAddress() && dbiMap->getLength() >= kPcieC4DbiSize) {
+      volatile uint8_t *dbi = reinterpret_cast<volatile uint8_t *>(dbiMap->getVirtualAddress());
+      const uint32_t vidDid = *reinterpret_cast<volatile uint32_t *>(dbi + 0x00U);
+      const uint32_t cmd = *reinterpret_cast<volatile uint32_t *>(dbi + 0x04U);
+      const uint32_t memBaseLimit = *reinterpret_cast<volatile uint32_t *>(dbi + kPcieDbiMemoryBaseOff);
+      dbiMap->release();
+      uint64_t dbiBar0 = 0;
+      const bool translated = (vidDid != 0xffffffffU) &&
+                              translatePcieC4DbiMemoryBase(static_cast<uint16_t>(memBaseLimit & 0xffffU), &dbiBar0);
+      NVME_LOG("PCIe C4 DBI 0x%llx VID:DID=0x%x CMD=0x%x MEM_BASE_LIMIT=0x%x translated=0x%llx\n",
+               kPcieC4DbiBase, vidDid, cmd, memBaseLimit, dbiBar0);
+      if (translated) {
+        *outBar0 = dbiBar0;
+        *outSource = "dbi";
+        return true;
+      }
+    } else {
+      OSSafeReleaseNULL(dbiMap);
+      NVME_LOG("failed to map PCIe C4 DBI at 0x%llx\n", kPcieC4DbiBase);
+    }
+  }
+
+  // 6. Verified Linux hardware default fallback.
+  *outBar0 = kNvmeBar0Base;
+  *outSource = "default";
+  return true;
+}
+
 bool TegraNvmeController::initController() {
   cap = readReg64(kRegCap);
   const uint32_t vs = readReg32(kRegVs);
@@ -1045,7 +1182,11 @@ bool TegraNvmeController::initController() {
   mpsMin = capMpsMin(cap);
   timeoutMs = capTimeoutMs(cap);
   if (timeoutMs < kDefaultTimeoutMs) timeoutMs = kDefaultTimeoutMs;
-  if (vs < 0x00010000U || mpsMin != 0U) return false; // require NVMe >= 1.0 and 4 KiB MPS
+  if (cap == ~0ULL || vs == 0xffffffffU || vs < 0x00010000U || mpsMin != 0U) {
+    NVME_LOG("invalid controller registers at BAR0=0x%llx CAP=0x%llx VS=0x%x dstrd=%u mpsMin=%u\n",
+             bar0Base, cap, vs, dstrd, mpsMin);
+    return false; // require NVMe >= 1.0 and 4 KiB MPS
+  }
 
   // Quiesce any controller state left by EDK2 before taking over queues.
   if (readReg32(kRegCc) & kCcEn) {
@@ -1429,15 +1570,30 @@ bool TegraNvmeController::start(IOService *provider) {
   if (nvmeArg == 0U && rootArg == 0U) {
     return false;
   }
-  uint32_t requestedMode = 0;
-  PE_parse_boot_argn("tegra-nvme-store", &requestedMode, sizeof(requestedMode));
-  storeMode = (requestedMode <= 2U) ? requestedMode : 0U;
+  uint32_t tegraPersist = 0, shengPersist = 0, nvmeStore = 0;
+  const bool hasTegraPersist = PE_parse_boot_argn("tegra-data-persist", &tegraPersist, sizeof(tegraPersist));
+  const bool hasShengPersist = PE_parse_boot_argn("sheng-data-persist", &shengPersist, sizeof(shengPersist));
+  const bool hasNvmeStore = PE_parse_boot_argn("tegra-nvme-store", &nvmeStore, sizeof(nvmeStore));
+  storeMode = resolveStoreMode(hasTegraPersist, tegraPersist,
+                               hasShengPersist, shengPersist,
+                               hasNvmeStore, nvmeStore,
+                               rootArg != 0U);
+  NVME_LOG("start tegra-nvme=%u native-ufs-root=%u storeMode=%u\n", nvmeArg, rootArg, storeMode);
 
   ioLock = IOLockAlloc();
   if (!ioLock) return false;
   if (!verifySmmu()) return false;
+  // Never touch PCIe C4 DBI or NVMe BAR0 while APPL indicates reset or LTSSM disabled.
+  if (!verifyPcieC4Ready()) return false;
 
-  IODeviceMemory *bar = IODeviceMemory::withRange(kNvmeBar0Base, kNvmeBar0Size);
+  uint64_t resolvedBar0 = 0;
+  const char *barSource = "";
+  if (!resolveNvmeBar0(provider, &resolvedBar0, &barSource)) return false;
+  bar0Base = resolvedBar0;
+  tegra_nvme_bar0 = bar0Base;
+  NVME_LOG("mapping NVMe BAR0=0x%llx size=0x%llx source=%s\n", bar0Base, kNvmeBar0Size, barSource);
+
+  IODeviceMemory *bar = IODeviceMemory::withRange(bar0Base, kNvmeBar0Size);
   if (!bar) return false;
   barMap = bar->map(kIOMapInhibitCache);
   bar->release();

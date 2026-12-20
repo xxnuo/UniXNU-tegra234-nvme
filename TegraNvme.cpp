@@ -14,19 +14,32 @@
 //      ("OS", "SystemOS", "App") and export the exact native_ufs_store_* interface
 //      consumed by UniXNU RamBlock/NativeRamBlock.cpp.
 
+#include <IOKit/IOBSD.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <kern/clock.h>
 #include <kern/task.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/crypto/sha2.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/param.h>
+#include <sys/types.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_map.h>
+
+extern "C" {
+extern unsigned long gPhysBase, gPhysSize;
+}
 
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 #include "verified_root.h"
@@ -37,6 +50,12 @@ extern const uint8_t verified_root_key[VR_KEY_BYTES];
 #endif
 
 #include "TegraNvmeCore.h"
+
+#define NVME_LOG(fmt, ...)                  \
+  do {                                      \
+    kprintf("TegraNvme: " fmt, ##__VA_ARGS__); \
+    IOLog("TegraNvme: " fmt, ##__VA_ARGS__);   \
+  } while (0)
 
 namespace {
 
@@ -170,6 +189,23 @@ volatile uint64_t tegra_nvme_writes = 0;
 volatile uint64_t tegra_nvme_flushes = 0;
 volatile uint64_t tegra_nvme_fence_rejects = 0;
 volatile uint32_t tegra_nvme_windows_published = 0;
+volatile uint32_t tegra_nvme_probe_only = 0;
+
+// VerifiedRoot binding symbols consumed by offline-owner-*.patch and macos-app-cryptex.patch.
+int native_verified_block_root_authorized(dev_t device);
+int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]);
+int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
+int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *manifestDigest);
+bool tegra_nvme_bootstrap_controller(IOService *provider);
+
+volatile uint32_t native_verified_block_root_device = 0;
+volatile uint32_t native_verified_block_root_media_matches = 0;
+volatile uint32_t native_verified_block_root_provider_depth = 0;
+volatile uint32_t native_verified_block_root_uuid_match = 0;
+volatile uint32_t native_verified_block_wrong_uuid_refused = 0;
+char native_verified_block_root_uuid[37] = {};
+volatile uint64_t native_tegra_verified_blocks = 0;
+volatile uint32_t native_tegra_integrity_failures = 0;
 }
 
 class TegraNvmeWindowDevice;
@@ -207,6 +243,8 @@ class TegraNvmeController : public IOService {
   LbaFence storeFence;
   GptPartition unixnuPart = {};
   ShngRootManifest manifest = {};
+  bool manifestPresent = false;
+  bool probeOnly = false;
   bool online = false;
   bool storeOpen = false;
   unsigned storeMode = 0;
@@ -248,6 +286,9 @@ class TegraNvmeController : public IOService {
   bool initController();
   bool discoverGptAndFence();
   bool loadManifest();
+  bool loadWindowVerificationLocked(const ShngRootEntry &win, const VrootBundle *bundle,
+                                      vm_offset_t *outStorage, vm_size_t *outStorageBytes,
+                                      uint64_t *outEnvelopeBytes, void *outView);
   void publishWindows();
   unsigned checkGptIntactLocked();
 
@@ -257,7 +298,10 @@ public:
   void free() override;
 
   bool readWindowBytes(const ShngRootEntry &entry, uint64_t relOffset, uint64_t bytes, void *dst);
-  unsigned getStoreMode() const { return online ? storeMode : 0U; }
+  bool readVerifiedWindowBytes(const ShngRootEntry &entry, const void *viewPtr,
+                               uint64_t relOffset, uint64_t bytes, void *dst);
+  void failIntegrityLocked();
+  unsigned getStoreMode() const { return (online && !probeOnly) ? storeMode : 0U; }
   int openStore(uint64_t blocks4k, uint64_t *firstLba, const char **why);
   int readStore(uint64_t rel4k, uint32_t blocks4k, void *dst);
   int readStoreVector(const NativeUfsStoreRun *runs, uint32_t count);
@@ -275,11 +319,22 @@ class TegraNvmeWindowDevice : public IOBlockStorageDevice {
   TegraNvmeController *controller = nullptr;
   ShngRootEntry entry = {};
   bool online = false;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  struct vr_view verified = {};
+  vm_offset_t verifiedStorage = 0;
+  vm_size_t verifiedStorageBytes = 0;
+  uint64_t verifiedEnvelopeBytes = 0;
+  bool verifiedReady = false;
+#endif
 
 public:
-  bool initWithWindow(TegraNvmeController *ctrl, const ShngRootEntry &win);
+  bool initWithWindow(TegraNvmeController *ctrl, const ShngRootEntry &win,
+                      vm_offset_t storage, vm_size_t storageBytes,
+                      uint64_t envelopeBytes, const void *viewPtr);
+  bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest) const;
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
+  void free() override;
   const char *windowName() const { return entry.name; }
 
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -336,11 +391,49 @@ public:
 
 OSDefineMetaClassAndStructors(TegraNvmeWindowDevice, IOBlockStorageDevice)
 
-bool TegraNvmeWindowDevice::initWithWindow(TegraNvmeController *ctrl, const ShngRootEntry &win) {
+bool TegraNvmeWindowDevice::initWithWindow(TegraNvmeController *ctrl, const ShngRootEntry &win,
+                                           vm_offset_t storage, vm_size_t storageBytes,
+                                           uint64_t envelopeBytes, const void *viewPtr) {
   if (!ctrl || !IOBlockStorageDevice::init()) return false;
   controller = ctrl;
   entry = win;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (storage && storageBytes && envelopeBytes && viewPtr) {
+    verifiedStorage = storage;
+    verifiedStorageBytes = storageBytes;
+    verifiedEnvelopeBytes = envelopeBytes;
+    verified = *static_cast<const struct vr_view *>(viewPtr);
+    verifiedReady = (verified.hashes != nullptr && verified.image_bytes == entry.size);
+  }
+#else
+  (void)storage;
+  (void)storageBytes;
+  (void)envelopeBytes;
+  (void)viewPtr;
+#endif
   return true;
+}
+
+bool TegraNvmeWindowDevice::authenticatesVolume(const char *uuid, uint8_t *manifestDigest) const {
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+  if (!uuid || !online || !verifiedReady || !verifiedStorage || !verified.hashes) return false;
+  char expected[37] = {};
+  formatUuidUpper(verified.volume_uuid, expected);
+  if (strcmp(uuid, expected) != 0) return false;
+  if (manifestDigest) {
+    const uint64_t expectedBytes = VR_HEADER_BYTES + VR_SIGNATURE_BYTES + verified.block_count * 32ULL;
+    if (verifiedEnvelopeBytes != expectedBytes) return false;
+    SHA384_CTX ctx;
+    SHA384_Init(&ctx);
+    SHA384_Update(&ctx, reinterpret_cast<const void *>(verifiedStorage), size_t(verifiedEnvelopeBytes));
+    SHA384_Final(manifestDigest, &ctx);
+  }
+  return true;
+#else
+  (void)uuid;
+  (void)manifestDigest;
+  return false;
+#endif
 }
 
 bool TegraNvmeWindowDevice::start(IOService *provider) {
@@ -376,6 +469,20 @@ void TegraNvmeWindowDevice::stop(IOService *provider) {
   IOBlockStorageDevice::stop(provider);
 }
 
+void TegraNvmeWindowDevice::free() {
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (verifiedStorage && verifiedStorageBytes) {
+    kmem_free(kernel_map, verifiedStorage, verifiedStorageBytes);
+    verifiedStorage = 0;
+    verifiedStorageBytes = 0;
+    verifiedEnvelopeBytes = 0;
+    verified = {};
+    verifiedReady = false;
+  }
+#endif
+  IOBlockStorageDevice::free();
+}
+
 IOReturn TegraNvmeWindowDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                                  IOStorageAttributes *, IOStorageCompletion *completion) {
   if (!buffer || !completion || !completion->action || !count) return kIOReturnBadArgument;
@@ -386,17 +493,32 @@ IOReturn TegraNvmeWindowDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
   const uint64_t bytes = count * 512ULL;
   if (buffer->getLength() < bytes) return kIOReturnBadArgument;
 
-  uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(bytes < kMaxTransferBytes ? bytes : kMaxTransferBytes));
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+  if (!verifiedReady) {
+    completion->action(completion->target, completion->parameter, kIOReturnNotPrivileged, 0);
+    return kIOReturnSuccess;
+  }
+#endif
+
+  const uint64_t chunkCap = (bytes < (1ULL << 20)) ? bytes : (1ULL << 20);
+  uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(size_t(chunkCap)));
   if (!tmp) return kIOReturnNoMemory;
-  const size_t tmpCap = size_t(bytes < kMaxTransferBytes ? bytes : kMaxTransferBytes);
   uint64_t done = 0;
   IOReturn status = kIOReturnSuccess;
   while (done < bytes) {
-    const uint64_t chunk = (bytes - done < tmpCap) ? (bytes - done) : tmpCap;
+    const uint64_t chunk = (bytes - done < chunkCap) ? (bytes - done) : chunkCap;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+    const bool ok = controller->readVerifiedWindowBytes(entry, &verified, block * 512ULL + done, chunk, tmp);
+    if (!ok) {
+      status = kIOReturnNotPrivileged;
+      break;
+    }
+#else
     if (!controller->readWindowBytes(entry, block * 512ULL + done, chunk, tmp)) {
       status = kIOReturnIOError;
       break;
     }
+#endif
     const uint64_t copied = buffer->writeBytes(done, tmp, chunk);
     done += copied;
     if (copied != chunk) {
@@ -404,7 +526,7 @@ IOReturn TegraNvmeWindowDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
       break;
     }
   }
-  IOFree(tmp, tmpCap);
+  IOFree(tmp, size_t(chunkCap));
   completion->action(completion->target, completion->parameter, status, done);
   return kIOReturnSuccess;
 }
@@ -873,8 +995,9 @@ bool TegraNvmeController::verifySmmu() {
   if (rep.action == SmmuStreamAction::GlobalBypass ||
       rep.action == SmmuStreamAction::MatchedBypass ||
       rep.action == SmmuStreamAction::UnmatchedBypass) {
-    IOLog("TegraNvme: SMMU-500 stream 0x%x bypass active (action=%u sCR0=0x%x IDR0=0x%x)\n",
-          kNvmeStreamId, static_cast<unsigned>(rep.action), rep.scr0, rep.idr0);
+    NVME_LOG("SMMU-500 0x%llx sid=0x%x bypass active action=%u IDR0=0x%x sCR0=0x%x GFSR=0x%x slot=%u SMR=0x%x S2CR=0x%x\n",
+             kSmmuNiso0Base, kNvmeStreamId, static_cast<unsigned>(rep.action),
+             rep.idr0, rep.scr0, rep.gfsr, rep.matchedSlot, rep.smr, rep.s2cr);
     return true;
   }
 
@@ -887,15 +1010,17 @@ bool TegraNvmeController::verifySmmu() {
     const Status st = configureSmmuStreamBypass(io, kNvmeStreamId, &rep);
     tegra_nvme_smmu_action = static_cast<uint32_t>(rep.action);
     if (st == Status::Ok) {
-      IOLog("TegraNvme: SMMU-500 stream 0x%x explicitly reconfigured to bypass\n", kNvmeStreamId);
+      NVME_LOG("SMMU-500 0x%llx sid=0x%x reconfigured to bypass IDR0=0x%x sCR0=0x%x slot=%u SMR=0x%x S2CR=0x%x\n",
+               kSmmuNiso0Base, kNvmeStreamId, rep.idr0, rep.scr0, rep.matchedSlot, rep.smr, rep.s2cr);
       return true;
     }
-    IOLog("TegraNvme: SMMU-500 bypass configuration failed (status=%u)\n", static_cast<unsigned>(st));
+    NVME_LOG("SMMU-500 bypass configuration failed status=%u IDR0=0x%x sCR0=0x%x GFSR=0x%x\n",
+             static_cast<unsigned>(st), rep.idr0, rep.scr0, rep.gfsr);
     return false;
   }
 
-  IOLog("TegraNvme: refusing DMA: SMMU-500 stream 0x%x requires translation/policy (action=%u sCR0=0x%x gfsr=0x%x)\n",
-        kNvmeStreamId, static_cast<unsigned>(rep.action), rep.scr0, rep.gfsr);
+  NVME_LOG("refusing DMA: SMMU-500 sid=0x%x action=%u IDR0=0x%x sCR0=0x%x GFSR=0x%x SMR=0x%x S2CR=0x%x\n",
+           kNvmeStreamId, static_cast<unsigned>(rep.action), rep.idr0, rep.scr0, rep.gfsr, rep.smr, rep.s2cr);
   return false;
 }
 
@@ -949,8 +1074,16 @@ bool TegraNvmeController::initController() {
     return false;
   }
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
+  const uint16_t ctrlVid = readLe16(scratchVirt + 0);
+  char ctrlSerial[24] = {};
+  char ctrlModel[44] = {};
+  extractNvmeAscii(scratchVirt + 4, 20, ctrlSerial, sizeof(ctrlSerial));
+  extractNvmeAscii(scratchVirt + 24, 40, ctrlModel, sizeof(ctrlModel));
   const uint8_t mdts = scratchVirt[77];
   maxTransferBytes = maxTransferBytesFromMdts(mdts, mpsMin);
+  NVME_LOG("CAP=0x%llx VS=0x%x dstrd=%u mpsMin=%u MDTS=%u maxXfer=%llu\n",
+           cap, vs, dstrd, mpsMin, mdts, maxTransferBytes);
+  NVME_LOG("Identify Controller VID=0x%04x SN='%s' MN='%s'\n", ctrlVid, ctrlSerial, ctrlModel);
 
   // Identify Namespace 1 (CNS=0) for NSZE and LBADS.
   dcacheCleanInvalidateRange(scratchVirt, kNvmePageSize);
@@ -969,6 +1102,7 @@ bool TegraNvmeController::initController() {
   }
   lbaBytes = 1U << lbads;
   tegra_nvme_lba_bytes = lbaBytes;
+  NVME_LOG("Identify Namespace %u NSZE=%llu lbaBytes=%u\n", nsid, totalDiskLbas, lbaBytes);
 
   // Create polling I/O CQ and SQ (qid=1).
   if (!encodeCreateIoCqSqe(adminQ.nextCid++, 1, ioQ.depth, ioQ.cqPhys, &sqe) ||
@@ -1028,14 +1162,14 @@ unsigned TegraNvmeController::checkGptIntactLocked() {
 bool TegraNvmeController::discoverGptAndFence() {
   const unsigned rc = checkGptIntactLocked();
   if (rc != 0U) {
-    IOLog("TegraNvme: GPT verification failed (rc=%u); hard fence not armed\n", rc);
+    NVME_LOG("GPT verification failed (rc=%u); hard fence not armed\n", rc);
     return false;
   }
   uint32_t strictP18 = 0;
   PE_parse_boot_argn("tegra-nvme-strict-p18", &strictP18, sizeof(strictP18));
   if (unixnuPart.firstLba != kExpectedUnixnuFirstLba || unixnuPart.lastLba != kExpectedUnixnuLastLba) {
-    IOLog("TegraNvme: unixnu LBA range %llu..%llu differs from verified p18 %llu..%llu\n",
-          unixnuPart.firstLba, unixnuPart.lastLba, kExpectedUnixnuFirstLba, kExpectedUnixnuLastLba);
+    NVME_LOG("unixnu LBA range %llu..%llu differs from verified p18 %llu..%llu\n",
+             unixnuPart.firstLba, unixnuPart.lastLba, kExpectedUnixnuFirstLba, kExpectedUnixnuLastLba);
     if (strictP18 == 1U) return false;
   }
   if (unixnuFence.arm(unixnuPart.firstLba, unixnuPart.lastLba, lbaBytes, /*ro=*/false) != Status::Ok) {
@@ -1043,30 +1177,225 @@ bool TegraNvmeController::discoverGptAndFence() {
   }
   tegra_nvme_unixnu_first_lba = unixnuFence.firstLba;
   tegra_nvme_unixnu_last_lba = unixnuFence.lastLba;
+  NVME_LOG("GPT verified '%s' index=%u LBA %llu..%llu (lbaBytes=%u)\n",
+           unixnuPart.name, unixnuPart.index, unixnuFence.firstLba, unixnuFence.lastLba, lbaBytes);
   return true;
 }
 
 bool TegraNvmeController::loadManifest() {
+  manifestPresent = false;
+  probeOnly = false;
   uint8_t header[kShngRootBlockBytes] = {};
   if (!transferFenceBytesLocked(unixnuFence, 0, sizeof(header), false, false, header, false)) {
     return false;
   }
+  if (memcmp(header, "SHNGROOT", 8) != 0) {
+    // Phase 2A probe: unixnu exists and is GPT-verified, but no SHNGROOT image flashed yet.
+    // Re-arm the fence read-only so zero writes are possible, and succeed cleanly.
+    if (unixnuFence.arm(unixnuPart.firstLba, unixnuPart.lastLba, lbaBytes, /*ro=*/true) != Status::Ok) {
+      return false;
+    }
+    probeOnly = true;
+    storeMode = 0U;
+    tegra_nvme_probe_only = 1U;
+    NVME_LOG("Phase 2A probe PASS (no SHNGROOT yet; 0 writes issued, fence read-only)\n");
+    return true;
+  }
   const Status st = parseShngRootManifest(header, unixnuFence.byteSize(), xnuSha256, &manifest);
   if (st != Status::Ok) {
-    IOLog("TegraNvme: invalid SHNGROOT manifest (status=%u)\n", static_cast<unsigned>(st));
+    NVME_LOG("invalid SHNGROOT manifest (status=%u)\n", static_cast<unsigned>(st));
     return false;
   }
+  manifestPresent = true;
+  NVME_LOG("SHNGROOT v%u entries=%u imageBytes=%llu storeBase=%llu\n",
+           manifest.version, manifest.count, manifest.imageBytes, manifest.storeBaseBytes);
   return true;
 }
 
+bool TegraNvmeController::loadWindowVerificationLocked(const ShngRootEntry &win, const VrootBundle *bundle,
+                                                       vm_offset_t *outStorage, vm_size_t *outStorageBytes,
+                                                       uint64_t *outEnvelopeBytes, void *outView) {
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+  if (!bundle || !outStorage || !outStorageBytes || !outEnvelopeBytes || !outView) return false;
+  *outStorage = 0;
+  *outStorageBytes = 0;
+  *outEnvelopeBytes = 0;
+  const VrootBundleEntry *matched = nullptr;
+  for (uint32_t i = 0; i < bundle->count; ++i) {
+    if (bundle->entries[i].imageBytes != win.size) continue;
+    if (matched) {
+      NVME_LOG("window %s: ambiguous VROOTB01 policy for size %llu\n", win.name, win.size);
+      return false;
+    }
+    matched = &bundle->entries[i];
+  }
+  if (!matched) {
+    NVME_LOG("window %s: no VROOTB01 policy for size %llu\n", win.name, win.size);
+    return false;
+  }
+
+  struct vr_view hdrView = {};
+  uint64_t envBytes = matched->bytes;
+  const ShngRootEntry *vrootObj = nullptr;
+  bool appendHashes = false;
+  if (matched->bytes == kVrootHeaderEnvelopeBytes) {
+    if (vr_open_header(matched->data, size_t(matched->bytes), verified_root_key, 1,
+                       &vr_xnu_crypto, &hdrView) != VR_OK || hdrView.image_bytes != win.size) {
+      NVME_LOG("window %s: vr_open_header failed\n", win.name);
+      return false;
+    }
+    char objName[32] = {};
+    snprintf(objName, sizeof(objName), "%s.vroot", win.name);
+    vrootObj = manifest.findObject(objName);
+    if (!vrootObj) {
+      NVME_LOG("window %s: missing SHNGROOT object '%s'\n", win.name, objName);
+      return false;
+    }
+    const uint64_t hashBytes = hdrView.block_count * 32ULL;
+    if (vrootObj->size == hashBytes) {
+      appendHashes = true;
+      envBytes = kVrootHeaderEnvelopeBytes + hashBytes;
+    } else if (vrootObj->size == kVrootHeaderEnvelopeBytes + hashBytes) {
+      appendHashes = false;
+      envBytes = vrootObj->size;
+    } else {
+      NVME_LOG("window %s: '%s' size %llu != expected hashBytes %llu\n", win.name, objName, vrootObj->size, hashBytes);
+      return false;
+    }
+  }
+
+  const vm_size_t allocBytes = round_page(static_cast<vm_size_t>(envBytes));
+  if (allocBytes < envBytes) return false;
+  vm_offset_t storage = 0;
+  if (kmem_alloc(kernel_map, &storage, allocBytes,
+                 static_cast<kma_flags_t>(KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    return false;
+  }
+  uint8_t *dst = reinterpret_cast<uint8_t *>(storage);
+  if (!vrootObj) {
+    memcpy(dst, matched->data, size_t(envBytes));
+  } else {
+    uint64_t writeAt = 0;
+    if (appendHashes) {
+      memcpy(dst, matched->data, size_t(kVrootHeaderEnvelopeBytes));
+      writeAt = kVrootHeaderEnvelopeBytes;
+    }
+    // Read vroot object safely in aligned bounce-sized chunks using a distinct buffer
+    // (never aliasing bounceVirt inside transferFenceBytesLocked).
+    uint8_t *objBuf = static_cast<uint8_t *>(IOMalloc(kBounceBytes));
+    if (!objBuf) {
+      kmem_free(kernel_map, storage, allocBytes);
+      return false;
+    }
+    uint64_t done = 0;
+    while (done < vrootObj->size) {
+      uint64_t copyLen = vrootObj->size - done;
+      if (copyLen > kBounceBytes) copyLen = kBounceBytes;
+      uint64_t readLen = 0;
+      if (!alignUpChecked(copyLen, lbaBytes, &readLen) || readLen > kBounceBytes ||
+          !transferFenceBytesLocked(unixnuFence, vrootObj->offset + done, readLen,
+                                    false, false, objBuf, false)) {
+        IOFree(objBuf, kBounceBytes);
+        kmem_free(kernel_map, storage, allocBytes);
+        return false;
+      }
+      memcpy(dst + writeAt + done, objBuf, size_t(copyLen));
+      done += copyLen;
+    }
+    IOFree(objBuf, kBounceBytes);
+  }
+
+  if (vm_map_protect(kernel_map, storage, storage + allocBytes, VM_PROT_READ, TRUE) != KERN_SUCCESS) {
+    kmem_free(kernel_map, storage, allocBytes);
+    return false;
+  }
+  struct vr_view view = {};
+  if (vr_open(reinterpret_cast<const uint8_t *>(storage), size_t(envBytes), verified_root_key, 1,
+              &vr_xnu_crypto, &view) != VR_OK || view.image_bytes != win.size) {
+    NVME_LOG("window %s: vr_open failed\n", win.name);
+    kmem_free(kernel_map, storage, allocBytes);
+    return false;
+  }
+  *outStorage = storage;
+  *outStorageBytes = allocBytes;
+  *outEnvelopeBytes = envBytes;
+  *static_cast<struct vr_view *>(outView) = view;
+  char uuidText[37] = {};
+  formatUuidUpper(view.volume_uuid, uuidText);
+  NVME_LOG("window %s: VerifiedRoot OK uuid=%s blocks=%llu\n", win.name, uuidText, view.block_count);
+  return true;
+#else
+  (void)win;
+  (void)bundle;
+  if (outStorage) *outStorage = 0;
+  if (outStorageBytes) *outStorageBytes = 0;
+  if (outEnvelopeBytes) *outEnvelopeBytes = 0;
+  (void)outView;
+  return false;
+#endif
+}
+
 void TegraNvmeController::publishWindows() {
+  if (!manifestPresent) return;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+  VrootBundle bundle = {};
+  const VrootBundle *bundlePtr = nullptr;
+  IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+  if (map) {
+    OSData *range = OSDynamicCast(OSData, map->getProperty("RootPolicies"));
+    uint64_t phys = 0, len = 0;
+    if (range && range->getLength() == 16) {
+      memcpy(&phys, range->getBytesNoCopy(), 8);
+      memcpy(&len, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+    }
+    map->release();
+    if (len && (phys & 4095ULL) == 0 && phys >= gPhysBase && len <= gPhysSize &&
+        phys - gPhysBase <= gPhysSize - len) {
+      const uint8_t *virt = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(phys));
+      if (virt && parseVrootBundle(virt, len, &bundle) == Status::Ok) {
+        bundlePtr = &bundle;
+      }
+    }
+  }
+  if (!bundlePtr) {
+    NVME_LOG("RootPolicies VROOTB01 absent or invalid; refusing unverified window publication\n");
+    return;
+  }
+#else
+  const VrootBundle *bundlePtr = nullptr;
+#endif
+
   uint32_t published = 0;
   for (size_t i = 0; i < sizeof(kMacOsWindows) / sizeof(kMacOsWindows[0]); ++i) {
     const ShngRootEntry *win = manifest.findWindow(kMacOsWindows[i]);
     if (!win) continue;
+    vm_offset_t storage = 0;
+    vm_size_t storageBytes = 0;
+    uint64_t envelopeBytes = 0;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+    struct vr_view view = {};
+    void *viewPtr = &view;
+#else
+    void *viewPtr = nullptr;
+#endif
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+    IOLockLock(ioLock);
+    const bool vrOk = loadWindowVerificationLocked(*win, bundlePtr, &storage, &storageBytes, &envelopeBytes, viewPtr);
+    IOLockUnlock(ioLock);
+    if (!vrOk) {
+      NVME_LOG("window %s: verification setup failed; skipped\n", win->name);
+      continue;
+    }
+#else
+    (void)bundlePtr;
+#endif
     TegraNvmeWindowDevice *dev = new TegraNvmeWindowDevice;
-    if (!dev) continue;
-    if (!dev->initWithWindow(this, *win) || !dev->attach(this) || !dev->start(this)) {
+    if (!dev) {
+      if (storage && storageBytes) kmem_free(kernel_map, storage, storageBytes);
+      continue;
+    }
+    if (!dev->initWithWindow(this, *win, storage, storageBytes, envelopeBytes, viewPtr) ||
+        !dev->attach(this) || !dev->start(this)) {
       dev->detach(this);
       dev->release();
       continue;
@@ -1078,8 +1407,10 @@ void TegraNvmeController::publishWindows() {
 
 bool TegraNvmeController::start(IOService *provider) {
   if (!IOService::start(provider)) return false;
-  uint32_t enabled = 0;
-  if (!PE_parse_boot_argn("tegra-nvme", &enabled, sizeof(enabled)) || enabled == 0U) {
+  uint32_t nvmeArg = 0, rootArg = 0;
+  PE_parse_boot_argn("tegra-nvme", &nvmeArg, sizeof(nvmeArg));
+  PE_parse_boot_argn("native-ufs-root", &rootArg, sizeof(rootArg));
+  if (nvmeArg == 0U && rootArg == 0U) {
     return false;
   }
   uint32_t requestedMode = 0;
@@ -1177,6 +1508,61 @@ bool TegraNvmeController::readWindowBytes(const ShngRootEntry &entry, uint64_t r
                                                      dst, /*requireStoreFence=*/false);
   IOLockUnlock(ioLock);
   return ok;
+}
+
+void TegraNvmeController::failIntegrityLocked() {
+  __atomic_fetch_add(&native_tegra_integrity_failures, 1, __ATOMIC_RELAXED);
+  quiesceLocked();
+}
+
+bool TegraNvmeController::readVerifiedWindowBytes(const ShngRootEntry &entry, const void *viewPtr,
+                                                  uint64_t relOffset, uint64_t bytes, void *dst) {
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+  if (!online || !ioLock || !viewPtr || !dst || !bytes) return false;
+  const struct vr_view *view = static_cast<const struct vr_view *>(viewPtr);
+  if (!view->hashes || view->image_bytes != entry.size) return false;
+  if (relOffset > entry.size || bytes > entry.size - relOffset) {
+    __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
+    return false;
+  }
+  const uint64_t begin = relOffset;
+  const uint64_t end = relOffset + bytes;
+  const uint64_t alignedBegin = begin & ~uint64_t(VR_BLOCK_BYTES - 1U);
+  const uint64_t pad = (VR_BLOCK_BYTES - (end & (VR_BLOCK_BYTES - 1U))) & (VR_BLOCK_BYTES - 1U);
+  const uint64_t clampedPad = (pad > entry.size - end) ? (entry.size - end) : pad;
+  const uint64_t span = (end + clampedPad) - alignedBegin;
+  uint64_t readLen = 0;
+  if (!alignUpChecked(span, lbaBytes, &readLen)) return false;
+
+  uint8_t *snapshot = static_cast<uint8_t *>(IOMalloc(size_t(readLen)));
+  if (!snapshot) return false;
+  IOLockLock(ioLock);
+  bool ok = online && transferFenceBytesLocked(unixnuFence, entry.offset + alignedBegin,
+                                               readLen, false, false, snapshot, false);
+  if (ok) {
+    for (uint64_t off = 0; off < span; off += VR_BLOCK_BYTES) {
+      const uint64_t blkLen = (span - off < VR_BLOCK_BYTES) ? (span - off) : VR_BLOCK_BYTES;
+      const uint64_t blkIdx = (alignedBegin + off) / VR_BLOCK_BYTES;
+      if (vr_verify_block(view, blkIdx, snapshot + off, size_t(blkLen), &vr_xnu_crypto) != VR_OK) {
+        failIntegrityLocked();
+        ok = false;
+        break;
+      }
+      __atomic_fetch_add(&native_tegra_verified_blocks, 1, __ATOMIC_RELAXED);
+    }
+  }
+  IOLockUnlock(ioLock);
+  if (ok) memcpy(dst, snapshot + (begin - alignedBegin), size_t(bytes));
+  IOFree(snapshot, size_t(readLen));
+  return ok;
+#else
+  (void)entry;
+  (void)viewPtr;
+  (void)relOffset;
+  (void)bytes;
+  (void)dst;
+  return false;
+#endif
 }
 
 int TegraNvmeController::openStore(uint64_t blocks4k, uint64_t *firstLba, const char **why) {
@@ -1298,5 +1684,158 @@ int native_ufs_store_sync(void) {
 
 unsigned native_ufs_store_gpt_check(void) {
   return gController ? gController->gptCheck() : 1U;
+}
+
+int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *manifestDigest) {
+  TegraNvmeWindowDevice *win = OSDynamicCast(TegraNvmeWindowDevice, provider);
+  if (!win) return -1;
+  return win->authenticatesVolume(uuid, manifestDigest) ? 1 : 0;
+}
+
+static int verifiedVolumeQuery(dev_t device, const char *expectedUUID, uint8_t *manifestDigest) {
+  native_verified_block_root_device = static_cast<uint32_t>(device);
+  native_verified_block_root_media_matches = 0;
+  native_verified_block_root_provider_depth = 0;
+  native_verified_block_root_uuid_match = 0;
+  native_verified_block_wrong_uuid_refused = 0;
+  bzero(native_verified_block_root_uuid, sizeof(native_verified_block_root_uuid));
+
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity(2);
+  OSNumber *mjr = OSNumber::withNumber(static_cast<unsigned>(major(static_cast<uint32_t>(device))), 32);
+  OSNumber *mnr = OSNumber::withNumber(static_cast<unsigned>(minor(static_cast<uint32_t>(device))), 32);
+  if (!matching || !properties || !mjr || !mnr) {
+    OSSafeReleaseNULL(mnr);
+    OSSafeReleaseNULL(mjr);
+    OSSafeReleaseNULL(properties);
+    OSSafeReleaseNULL(matching);
+    return 0;
+  }
+  const bool ready = properties->setObject(kIOBSDMajorKey, mjr) &&
+                     properties->setObject(kIOBSDMinorKey, mnr) &&
+                     matching->setObject("IOPropertyMatch", properties);
+  mnr->release();
+  mjr->release();
+  properties->release();
+  OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+  matching->release();
+  if (!iterator) return 0;
+
+  bool authenticated = false;
+  unsigned matches = 0, depth = 0;
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    if (!media) continue;
+    if (++matches != 1) {
+      authenticated = false;
+      break;
+    }
+    OSString *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
+    if (!uuid || uuid->getLength() != 36 ||
+        (expectedUUID && strcmp(expectedUUID, uuid->getCStringNoCopy()) != 0)) {
+      continue;
+    }
+    strlcpy(native_verified_block_root_uuid, uuid->getCStringNoCopy(),
+            sizeof(native_verified_block_root_uuid));
+    for (IOService *provider = media; provider && depth < 64; provider = provider->getProvider()) {
+      ++depth;
+      TegraNvmeWindowDevice *win = OSDynamicCast(TegraNvmeWindowDevice, provider);
+      if (!win) continue;
+      authenticated = win->authenticatesVolume(uuid->getCStringNoCopy(), manifestDigest);
+      native_verified_block_root_uuid_match = authenticated ? 1U : 0U;
+      char wrong[37];
+      strlcpy(wrong, uuid->getCStringNoCopy(), sizeof(wrong));
+      wrong[0] ^= 1;
+      native_verified_block_wrong_uuid_refused = win->authenticatesVolume(wrong, nullptr) ? 0U : 1U;
+      break;
+    }
+  }
+  iterator->release();
+  native_verified_block_root_media_matches = matches;
+  native_verified_block_root_provider_depth = depth;
+  if (!authenticated || matches != 1) {
+    if (manifestDigest) bzero(manifestDigest, SHA384_DIGEST_LENGTH);
+    return 0;
+  }
+  return 1;
+}
+
+int native_verified_block_root_authorized(dev_t device) {
+  return verifiedVolumeQuery(device, nullptr, nullptr);
+}
+
+int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]) {
+  if (!digest) return 0;
+  bzero(digest, SHA384_DIGEST_LENGTH);
+  if (!uuid || strlen(uuid) != 36) return 0;
+  return verifiedVolumeQuery(device, uuid, digest);
+}
+
+int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size) {
+  if (!uuid || !device || !path || size < 6 || strlen(uuid) != 36) return 0;
+  *device = NODEV;
+  path[0] = '\0';
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity(1);
+  OSString *wanted = OSString::withCString(uuid);
+  if (!matching || !properties || !wanted) {
+    OSSafeReleaseNULL(wanted);
+    OSSafeReleaseNULL(properties);
+    OSSafeReleaseNULL(matching);
+    return 0;
+  }
+  const bool ready = properties->setObject("UUID", wanted) &&
+                     matching->setObject("IOPropertyMatch", properties);
+  wanted->release();
+  properties->release();
+  OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+  matching->release();
+  if (!iterator) return 0;
+
+  unsigned matches = 0;
+  bool authenticated = false;
+  dev_t candidate = NODEV;
+  char candidatePath[64] = {};
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    if (!media) continue;
+    if (++matches != 1) {
+      authenticated = false;
+      break;
+    }
+    OSString *identity = OSDynamicCast(OSString, media->getProperty("UUID"));
+    OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+    OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *mnr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!identity || strcmp(identity->getCStringNoCopy(), uuid) != 0 || !name || !mjr || !mnr ||
+        !name->getLength() || name->getLength() >= sizeof(candidatePath) - 6 ||
+        name->getLength() >= size - 6 || mjr->unsigned64BitValue() > 255 ||
+        mnr->unsigned64BitValue() > 0xffffff) {
+      continue;
+    }
+    candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+    if (!native_verified_block_root_authorized(candidate)) continue;
+    snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
+    authenticated = true;
+  }
+  iterator->release();
+  if (!authenticated || matches != 1) return 0;
+  *device = candidate;
+  strlcpy(path, candidatePath, size);
+  return 1;
+}
+
+bool tegra_nvme_bootstrap_controller(IOService *provider) {
+  if (!provider) return false;
+  if (gController) return true;
+  TegraNvmeController *ctrl = new TegraNvmeController;
+  if (!ctrl) return false;
+  if (!ctrl->init() || !ctrl->attach(provider) || !ctrl->start(provider)) {
+    ctrl->detach(provider);
+    ctrl->release();
+    return false;
+  }
+  ctrl->release(); // retained by provider attachment
+  return true;
 }
 }

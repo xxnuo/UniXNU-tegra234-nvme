@@ -1024,7 +1024,8 @@ inline Status parseShngRootManifest(const uint8_t *block4096, uint64_t partition
       if (!isAligned(e.size, 512U)) return Status::BadAlignment;
       ++windows;
     } else if (version == 2U && e.flags == 3U && e.blockSize == 4096U) {
-      if (!isAligned(e.size, 4096U)) return Status::BadAlignment;
+      // Data objects (e.g., OS.vroot = block_count * 32 B) are 1 MiB-padded on disk
+      // by scripts/unixnu/userdata.py, so e.size need not be a multiple of 4096.
       ++objects;
     } else {
       return Status::InvalidManifest;
@@ -1051,6 +1052,79 @@ inline Status parseShngRootManifest(const uint8_t *block4096, uint64_t partition
   out->imageBytes = imageBytes;
   out->storeBaseBytes = storeBase;
   return Status::Ok;
+}
+
+// VROOTB01 policy bundle parser (matching DarwinBoot.c:1191 and payload.py:188).
+static constexpr uint64_t kVrootBundleMaxCount = 16ULL;
+static constexpr uint64_t kVrootHeaderEnvelopeBytes = 544ULL; // 160 B header + 384 B RSA-3072 sig
+static constexpr uint64_t kVrootBundleMaxBytes = 128ULL << 20;
+
+struct VrootBundleEntry {
+  const uint8_t *data;
+  uint64_t bytes;
+  uint64_t imageBytes; // header offset 24..31 (LE)
+};
+
+struct VrootBundle {
+  uint32_t count;
+  VrootBundleEntry entries[kVrootBundleMaxCount];
+};
+
+inline Status parseVrootBundle(const uint8_t *buf, uint64_t totalBytes, VrootBundle *out) {
+  if (!buf || !out) return Status::BadArgument;
+  memset(out, 0, sizeof(*out));
+  if (totalBytes < 32ULL || totalBytes > kVrootBundleMaxBytes) return Status::InvalidManifest;
+  if (memcmp(buf, "VROOTB01", 8) != 0) return Status::InvalidManifest;
+  const uint64_t version = readLe64(buf + 8);
+  const uint64_t count = readLe64(buf + 16);
+  const uint64_t declaredSize = readLe64(buf + 24);
+  if (version != 1ULL || count == 0ULL || count > kVrootBundleMaxCount || declaredSize != totalBytes) {
+    return Status::InvalidManifest;
+  }
+  const uint64_t tableEnd = 32ULL + 16ULL * count;
+  if (tableEnd > totalBytes) return Status::InvalidManifest;
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t off = readLe64(buf + 32ULL + i * 16ULL);
+    const uint64_t len = readLe64(buf + 40ULL + i * 16ULL);
+    if (len < kVrootHeaderEnvelopeBytes || off < tableEnd || off > totalBytes || len > totalBytes - off) {
+      return Status::OutOfBounds;
+    }
+    for (uint64_t j = 0; j < i; ++j) {
+      const uint64_t prevOff = uint64_t(out->entries[j].data - buf);
+      const uint64_t prevEnd = prevOff + (out->entries[j].bytes - 1ULL);
+      const uint64_t curEnd = off + (len - 1ULL);
+      if (prevOff <= curEnd && off <= prevEnd) return Status::OutOfBounds;
+    }
+    out->entries[i].data = buf + off;
+    out->entries[i].bytes = len;
+    out->entries[i].imageBytes = readLe64(buf + off + 24ULL);
+  }
+  out->count = uint32_t(count);
+  return Status::Ok;
+}
+
+inline void formatUuidUpper(const uint8_t uuid[16], char out[37]) {
+  static const char kHex[] = "0123456789ABCDEF";
+  unsigned at = 0;
+  for (unsigned i = 0; i < 16U; ++i) {
+    if (i == 4U || i == 6U || i == 8U || i == 10U) out[at++] = '-';
+    out[at++] = kHex[uuid[i] >> 4];
+    out[at++] = kHex[uuid[i] & 0x0fU];
+  }
+  out[at] = '\0';
+}
+
+inline void extractNvmeAscii(const uint8_t *src, size_t len, char *out, size_t outCap) {
+  if (!out || outCap == 0U) return;
+  out[0] = '\0';
+  if (!src || len == 0U) return;
+  size_t n = (len < outCap - 1U) ? len : (outCap - 1U);
+  while (n > 0U && (src[n - 1U] == ' ' || src[n - 1U] == '\0')) --n;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char c = src[i];
+    out[i] = (c >= 0x20U && c <= 0x7eU) ? char(c) : '?';
+  }
+  out[n] = '\0';
 }
 
 // Carve the persistent Data overlay window strictly after SHNGROOT imageBytes,

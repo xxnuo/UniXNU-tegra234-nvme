@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Build the arm64e Tegra234 NVMe storage runtime archive for UniXNU.
 
-Follows scripts/build-sheng-source-storage.py conventions: compiles
-TegraNvme.cpp alongside NativeRamBlock.cpp, the pinned IOStorageFamily
-IOBlockStorageDevice source, and VerifiedRoot policy headers for
-macos-27.3-26C5035r (OS, SystemOS, App).
+Compiles:
+  - TegraSourceStorage.cpp (normal __DATA,__mod_init_func; registers the
+    bootstrap personality, native_source_storage_parent(), and orin-autoreset)
+  - IOBlockStorageDevice.cpp, TegraNvme.cpp, NativeRamBlock.cpp (stripped
+    __DATA,__mod_init_func with globalized __GLOBAL__sub_I_* for late init once
+    com.apple.iokit.IOStorageFamily registers IOBlockStorageDevice)
+  - VerifiedRoot C verifier + XNU crypto adapter + owner RootAnchor.c
 """
 import argparse
 import hashlib
@@ -20,6 +23,12 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_UNIXNU = REPO.parent / 'UniXNU'
 REQUIRED_WINDOWS = ('OS', 'SystemOS', 'App')
 PINNED_IOSTORAGE_COMMIT = '7edb88fbae296fb7c8ce2f64e115e116e566d51c'
+LLVM_OBJCOPY_DIRS = (
+    '/opt/homebrew/opt/llvm@22/bin',
+    '/opt/homebrew/opt/llvm/bin',
+    '/usr/local/opt/llvm@22/bin',
+    '/usr/local/opt/llvm/bin',
+)
 
 
 def helper(name, path):
@@ -31,6 +40,16 @@ def helper(name, path):
 
 def sha256_file(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def find_llvm_objcopy(util_mod):
+    found = shutil.which('llvm-objcopy')
+    if found:
+        return found
+    found = shutil.which('llvm-objcopy', path=os.pathsep.join(LLVM_OBJCOPY_DIRS))
+    if found:
+        return found
+    return util_mod.tool('llvm-objcopy', 'brew install llvm@22')
 
 
 def build_policy_bundle(policies, build_id, tables_in_userdata, parser):
@@ -54,24 +73,25 @@ def build_policy_bundle(policies, build_id, tables_in_userdata, parser):
         expected[name] = (digest, identity and identity.upper())
     manifests = []
     for name in selected:
-        path = policies / name / 'manifest.bin'
-        verification = json.loads(path.with_name('verification.json').read_text())
+        verification_path = policies / name / 'verification.json'
+        verification = json.loads(verification_path.read_text())
         digest, identity = expected[name]
         if (not verification['real_c_signature_and_block_verification'] or
                 verification['image_sha256'] != digest or
                 verification['volume_uuid'] != identity or
                 verification['trusted_key_sha256'] != hashlib.sha256(key).hexdigest()):
             parser.error(f'{name}: policy verification does not match {build_id}')
-        header = path.with_name('manifest.header.bin')
+        header = policies / name / 'manifest.header.bin'
+        manifest = policies / name / 'manifest.bin'
         if tables_in_userdata and header.is_file():
             data = header.read_bytes()
             if len(data) != 544 or data[56:88].hex() != digest:
                 parser.error(f'{header}: policy header mismatch')
             manifests.append(data)
         else:
-            data = path.read_bytes()
+            data = manifest.read_bytes()
             if len(data) < 544 or data[56:88].hex() != digest:
-                parser.error(f'{path}: manifest mismatch')
+                parser.error(f'{manifest}: manifest mismatch')
             manifests.append(data[:544] if tables_in_userdata else data)
     cursor = 32 + 16 * len(manifests)
     table = bytearray()
@@ -86,22 +106,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, default=DEFAULT_UNIXNU, help='Path to UniXNU checkout')
     parser.add_argument('--tree', type=Path, help='Prepared XNU build tree (defaults to --unixnu)')
+    parser.add_argument('--device', type=Path, help='Device repository path (optional; mirrors UNIXNU_DEVICE)')
     parser.add_argument('--storage-source', type=Path, help='Pinned IOStorageFamily checkout')
     parser.add_argument('--policy-dir', type=Path, help='Directory holding OS/, SystemOS/, App/ signed policies')
-    parser.add_argument('--check-inputs', action='store_true', help='Validate sources and optional inputs without compiling')
+    parser.add_argument('--allow-empty-policy', action='store_true',
+                        help='Phase 2A probe mode: compile with zeroed anchor and no policy bundle')
+    parser.add_argument('--check-inputs', action='store_true', help='Validate sources without compiling')
     args = parser.parse_args()
 
     unixnu = args.unixnu.resolve()
     tree = (args.tree or unixnu).resolve()
+    if args.device:
+        os.environ['UNIXNU_DEVICE'] = str(args.device.resolve())
+    allow_empty = args.allow_empty_policy or os.environ.get('UNIXNU_ALLOW_EMPTY_POLICY', '') == '1'
+
     nvme_src = REPO / 'TegraNvme.cpp'
     nvme_hdr = REPO / 'TegraNvmeCore.h'
+    source_storage_src = REPO / 'TegraSourceStorage.cpp'
     ram_src = unixnu / 'drivers/RamBlock/NativeRamBlock.cpp'
     vr_header = unixnu / 'kits/VerifiedRoot/include/verified_root.h'
     vr_src = unixnu / 'kits/VerifiedRoot/src/verified_root.c'
     vr_crypto = unixnu / 'kits/VerifiedRoot/adapters/xnu_crypto.c'
 
     if args.check_inputs:
-        required_files = [nvme_src, nvme_hdr, ram_src, vr_header, vr_src, vr_crypto]
+        required_files = [nvme_src, nvme_hdr, source_storage_src, ram_src, vr_header, vr_src, vr_crypto]
         missing = [str(p) for p in required_files if not p.is_file()]
         if missing:
             parser.error('missing required sources:\n  ' + '\n  '.join(missing))
@@ -118,22 +146,27 @@ def main():
         parser.error('macos-27.3-26C5035r profile requires UNIXNU_IOS_VERSION >= 27')
 
     storage = (args.storage_source or tree / 'refer/IOStorageFamily').resolve()
-    policies = (args.policy_dir or tree / f'build/verified-root-{build_id}').resolve()
-    if not policies.is_dir():
-        parser.error(f'policy directory not found: {policies}')
-
     tables_in_userdata = os.environ.get('XNU_SOURCE_STORAGE_TABLES', '') == 'userdata'
-    key, selected, bundle = build_policy_bundle(policies, build_id, tables_in_userdata, parser)
+
+    out = tree / 'build/tegra-nvme-storage'
+    out.mkdir(parents=True, exist_ok=True)
+    if allow_empty:
+        key = bytes(395)
+        selected = []
+        bundle = None
+    else:
+        policies = (args.policy_dir or tree / f'build/verified-root-{build_id}').resolve()
+        if not policies.is_dir():
+            parser.error(f'policy directory not found: {policies} (pass --allow-empty-policy for Phase 2A probe)')
+        key, selected, bundle = build_policy_bundle(policies, build_id, tables_in_userdata, parser)
+        (out / 'root-policies.bin').write_bytes(bundle)
 
     build_mod = helper('source_compile', unixnu / 'scripts/build-sheng-source-drivers.py')
     headers_mod = helper('source_headers', unixnu / 'scripts/prepare-storage-headers.py')
     target_mod = helper('source_target', unixnu / 'scripts/kernel_target.py')
     util_mod = helper('unixnu_util', unixnu / 'scripts/unixnu/util.py')
 
-    out = tree / 'build/tegra-nvme-storage'
-    out.mkdir(parents=True, exist_ok=True)
     header_report = headers_mod.prepare(storage, PINNED_IOSTORAGE_COMMIT, out / 'headers')
-    (out / 'root-policies.bin').write_bytes(bundle)
 
     anchor = out / 'RootAnchor.c'
     anchor.write_text('#include <stdint.h>\nconst uint8_t verified_root_key[395] = {' +
@@ -169,16 +202,20 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',
         '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',
     ]
+    if allow_empty:
+        flags.append('-DTEGRA_ALLOW_EMPTY_POLICY=1')
     if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx':
         osx = out / 'macos-target.h'
         osx.write_text('/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
                        '#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
         flags += ['-include', str(osx)]
 
-    sources = [base, nvme_src, ram_src, vr_src, vr_crypto, anchor]
+    # TegraSourceStorage.cpp keeps __DATA,__mod_init_func intact; the other three stay late.
+    late_names = {'IOBlockStorageDevice.cpp', 'TegraNvme.cpp', 'NativeRamBlock.cpp'}
+    sources = [base, nvme_src, ram_src, source_storage_src, vr_src, vr_crypto, anchor]
     objects = []
     inputs = {str(nvme_hdr): sha256_file(nvme_hdr)}
-    objcopy = util_mod.tool('llvm-objcopy')
+    objcopy = find_llvm_objcopy(util_mod)
 
     for source in sources:
         record = c_rec if source.suffix == '.c' else cpp
@@ -193,7 +230,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         if result.returncode:
             raise SystemExit(result.stdout[-6000:])
         target_mod.check_object(output.read_bytes(), source.name)
-        if source.name in ('IOBlockStorageDevice.cpp', 'TegraNvme.cpp', 'NativeRamBlock.cpp'):
+        if source.name in late_names:
             late = output.with_suffix('.late.o')
             subprocess.run([
                 objcopy,
@@ -218,10 +255,11 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         archive=str(archive),
         archive_sha256=sha256_file(archive),
         windows=selected,
+        empty_policy=allow_empty,
         sources=inputs,
         headers=header_report,
         target=target_mod.TRIPLE,
-        policy_bundle_sha256=sha256_file(out / 'root-policies.bin'),
+        policy_bundle_sha256=(sha256_file(out / 'root-policies.bin') if bundle is not None else None),
         trusted_key_sha256=hashlib.sha256(key).hexdigest(),
         runtime_qualified=False,
     )

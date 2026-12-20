@@ -26,10 +26,11 @@ Bare-metal NVMe 1.4 storage driver and GOP framebuffer bring-up helper for Jetso
 
 ## Files
 
-- `TegraNvmeCore.h`: pure freestanding C++ core (NVMe 1.4 wire format, PRP builder, SMMU-500 inspector/bypass helper, GPT parser, `LbaFence`, `SHNGROOT` parser).
-- `TegraNvme.cpp`: IOKit driver publishing `OS`, `SystemOS`, `App` read-only `IOBlockStorageDevice` windows and exporting `native_ufs_store_{mode,open,read,readv,write,write_cached,sync,gpt_check}`.
+- `TegraNvmeCore.h`: pure freestanding C++ core (NVMe 1.4 wire format, PRP builder, SMMU-500 inspector/bypass helper, GPT parser, `LbaFence`, `SHNGROOT` v1/v2 parser, `VROOTB01` bundle parser).
+- `TegraNvme.cpp`: IOKit driver verifying SMMU-500, logging NVMe/GPT telemetry (`kprintf` + `IOLog`), supporting Phase 2A read-only probe when `SHNGROOT` is absent, authenticating `OS`/`SystemOS`/`App` windows via `VerifiedRoot`, exporting `native_verified_block_{root_authorized,manifest_sha384,volume_device}` + `native_ufs_block_authenticates`, and exporting `native_ufs_store_{mode,open,read,readv,write,write_cached,sync,gpt_check}`.
+- `TegraSourceStorage.cpp`: normal-init bootstrap `IOService` exporting `native_source_storage_parent()`, owning the single `orin-autoreset=<seconds>` timer (`PEHaltRestart(kPERestartCPU)` + PSCI `0x84000009` fallback), loading `com.apple.iokit.IOStorageFamily`, and invoking deferred `__GLOBAL__sub_I_*` constructors once.
 - `OrinDisplayProbe.cpp`: GOP framebuffer helper wiring `GopFramebuffer` (`NativeLegacyDisplay`, `NativeGOPPresenter`, weak `NativeMobileDisplay`).
-- `scripts/build-tegra-nvme-storage.py`: arm64e kernel archive recipe (supports `--check-inputs`).
+- `scripts/build-tegra-nvme-storage.py`: arm64e kernel archive recipe (supports `--check-inputs`, `--device`, `--allow-empty-policy`, `/opt/homebrew/opt/llvm@22/bin` lookup).
 - `scripts/build-orin-gop-display.py`: arm64e GOP display late-archive recipe (supports `--check-inputs`).
 - `tests/test_nvme_gpt_bounds.cpp`: host C++20 unit test suite.
 

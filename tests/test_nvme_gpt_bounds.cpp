@@ -490,6 +490,105 @@ void testNvmeWireEncoders() {
   printf("PASS: testNvmeWireEncoders\n");
 }
 
+void writeVrootHeaderStub(uint8_t *dst, uint64_t imageBytes) {
+  memset(dst, 0, size_t(kVrootHeaderEnvelopeBytes));
+  memcpy(dst, "VROOT01", 8);
+  writeLe32(dst + 8, 1U);
+  writeLe32(dst + 12, 160U);
+  writeLe32(dst + 16, 4096U);
+  writeLe64(dst + 24, imageBytes);
+  writeLe64(dst + 32, (imageBytes + 4095ULL) / 4096ULL);
+}
+
+void testVrootBundleAndShngRootV2() {
+  const uint64_t mib = 1ULL << 20;
+  // Valid 3-entry VROOTB01 header-only bundle (OS, SystemOS, App).
+  const uint64_t hdrSize = 32ULL + 16ULL * 3ULL;
+  const uint64_t total = hdrSize + 3ULL * kVrootHeaderEnvelopeBytes;
+  std::vector<uint8_t> bundle(total, 0);
+  memcpy(bundle.data(), "VROOTB01", 8);
+  writeLe64(bundle.data() + 8, 1ULL);
+  writeLe64(bundle.data() + 16, 3ULL);
+  writeLe64(bundle.data() + 24, total);
+  const uint64_t sizes[3] = {20ULL * mib, 10ULL * mib, 8ULL * mib};
+  for (uint64_t i = 0; i < 3; ++i) {
+    const uint64_t off = hdrSize + i * kVrootHeaderEnvelopeBytes;
+    writeLe64(bundle.data() + 32ULL + i * 16ULL, off);
+    writeLe64(bundle.data() + 40ULL + i * 16ULL, kVrootHeaderEnvelopeBytes);
+    writeVrootHeaderStub(bundle.data() + off, sizes[i]);
+  }
+  VrootBundle parsed = {};
+  assert(parseVrootBundle(bundle.data(), bundle.size(), &parsed) == Status::Ok);
+  assert(parsed.count == 3U);
+  assert(parsed.entries[0].imageBytes == sizes[0] && parsed.entries[0].bytes == kVrootHeaderEnvelopeBytes);
+  assert(parsed.entries[1].imageBytes == sizes[1]);
+  assert(parsed.entries[2].imageBytes == sizes[2]);
+
+  // Reject bad magic, bad version, count 0/17, size mismatch, overlap, out-of-bounds offset.
+  std::vector<uint8_t> bad = bundle;
+  bad[0] = 'X';
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::InvalidManifest);
+  bad = bundle;
+  writeLe64(bad.data() + 8, 2ULL);
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::InvalidManifest);
+  bad = bundle;
+  writeLe64(bad.data() + 16, 0ULL);
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::InvalidManifest);
+  bad = bundle;
+  writeLe64(bad.data() + 16, 17ULL);
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::InvalidManifest);
+  assert(parseVrootBundle(bundle.data(), bundle.size() - 1U, &parsed) == Status::InvalidManifest);
+  bad = bundle;
+  writeLe64(bad.data() + 32ULL + 16ULL, hdrSize); // overlaps entry 0
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::OutOfBounds);
+  bad = bundle;
+  writeLe64(bad.data() + 32ULL, hdrSize - 1ULL); // inside table
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::OutOfBounds);
+  bad = bundle;
+  writeLe64(bad.data() + 40ULL, kVrootHeaderEnvelopeBytes - 1ULL); // truncated entry
+  assert(parseVrootBundle(bad.data(), bad.size(), &parsed) == Status::OutOfBounds);
+
+  // SHNGROOT v2 with non-4096-multiple .vroot hash tables (1001 * 32 = 32032 B).
+  uint8_t hdr[4096] = {};
+  memcpy(hdr, "SHNGROOT", 8);
+  writeLe32(hdr + 8, 2U);
+  writeLe32(hdr + 12, 6U);
+  writeLe64(hdr + 16, 42ULL * mib);
+  writeShngEntry(hdr, 0, "OS", 1ULL * mib, 20ULL * mib, 512U, 1U);
+  writeShngEntry(hdr, 1, "SystemOS", 21ULL * mib, 10ULL * mib, 512U, 1U);
+  writeShngEntry(hdr, 2, "App", 31ULL * mib, 8ULL * mib, 512U, 1U);
+  writeShngEntry(hdr, 3, "OS.vroot", 39ULL * mib, 1001ULL * 32ULL, 4096U, 3U);
+  writeShngEntry(hdr, 4, "SystemOS.vroot", 40ULL * mib, 321ULL * 32ULL, 4096U, 3U);
+  writeShngEntry(hdr, 5, "App.vroot", 41ULL * mib, 13ULL * 32ULL, 4096U, 3U);
+  uint8_t digest[32] = {};
+  testSha256(hdr, 4064U, digest);
+  memcpy(hdr + 4064U, digest, 32);
+
+  LbaFence unixnu;
+  assert(unixnu.arm(kExpectedUnixnuFirstLba, kExpectedUnixnuLastLba, 512U, false) == Status::Ok);
+  ShngRootManifest m = {};
+  assert(parseShngRootManifest(hdr, unixnu.byteSize(), testSha256, &m) == Status::Ok);
+  assert(m.findObject("OS.vroot")->size == 32032ULL);
+  assert(m.findObject("SystemOS.vroot")->size == 10272ULL);
+  assert(m.findObject("App.vroot")->size == 416ULL);
+  assert(m.storeBaseBytes == 42ULL * mib);
+
+  // formatUuidUpper and extractNvmeAscii helpers.
+  const uint8_t uuidBytes[16] = {
+      0x84, 0x58, 0x1e, 0x99, 0x85, 0xbe, 0x49, 0x57,
+      0xac, 0x53, 0x29, 0x47, 0xe8, 0x87, 0xb3, 0xe4,
+  };
+  char uuidText[37] = {};
+  formatUuidUpper(uuidBytes, uuidText);
+  assert(strcmp(uuidText, "84581E99-85BE-4957-AC53-2947E887B3E4") == 0);
+
+  const uint8_t rawModel[20] = {'W', 'D', ' ', 'S', 'N', '5', '8', '0', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+  char model[24] = {};
+  extractNvmeAscii(rawModel, sizeof(rawModel), model, sizeof(model));
+  assert(strcmp(model, "WD SN580") == 0);
+  printf("PASS: testVrootBundleAndShngRootV2\n");
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +597,7 @@ int main() {
   testSmmu500();
   testManifestAndStoreFence();
   testNvmeWireEncoders();
+  testVrootBundleAndShngRootV2();
   printf("ALL TESTS PASSED\n");
   return 0;
 }

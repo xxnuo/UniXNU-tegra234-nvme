@@ -39,16 +39,20 @@
 #include <vm/vm_map.h>
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
 #include <vm/vm_kern_xnu.h>
-#include <vm/vm_map_internal.h>
 #endif
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
 }
 
-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY) && !defined(kmem_free)
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
+#if !defined(kmem_free)
 // xnu-12377 gates kmem_free behind !XNU_KERNEL_PRIVATE in <vm/vm_kern.h>.
 extern "C" void kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size);
+#endif
+// xnu-12377 gates vm_map_protect behind MACH_KERNEL_PRIVATE in <vm/vm_map_internal.h>.
+extern "C" kern_return_t vm_map_protect(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end,
+                                        boolean_t set_max, vm_prot_t new_prot);
 #endif
 
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK

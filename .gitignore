@@ -1,0 +1,7 @@
+.tmp/
+build/
+*.o
+*.a
+*.d
+*.pyc
+__pycache__/

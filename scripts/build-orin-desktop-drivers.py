@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -75,11 +76,12 @@ def _cstr(buf, off, end):
     return buf[off:nul].decode('utf-8', errors='replace')
 
 
-def parse_macho_symbols(buf, base_off=0):
+def parse_macho_symbols(buf, base_off=0, include_local=False):
     """Return (defined: dict[str, tuple[int, bool]], undefined: set[str], filesets: list[int]).
 
     Each defined entry maps symbol name -> (vmaddr, is_exec). Handles arm64e
-    (masks cpusubtype low byte) and MH_FILESET containers.
+    (masks cpusubtype low byte) and MH_FILESET containers. When include_local is
+    True, N_EXT definitions take precedence over non-N_EXT N_SECT symbols.
     """
     magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = (
         struct.unpack_from('<IIIIIIII', buf, base_off)
@@ -128,6 +130,7 @@ def parse_macho_symbols(buf, base_off=0):
         return any(lo <= addr < hi for lo, hi in exec_ranges)
 
     defined = {}
+    local_defined = {}
     undefined = set()
     for symoff, nsyms, stroff, strsize in symtabs:
         str_end = stroff + strsize
@@ -139,33 +142,44 @@ def parse_macho_symbols(buf, base_off=0):
             )
             if n_type & N_STAB:
                 continue
-            if not (n_type & N_EXT):
-                continue
             if stroff + strx >= str_end:
                 continue
             name = _cstr(buf, stroff + strx, str_end)
             if not name:
                 continue
             kind = n_type & N_TYPE
-            if kind == 0:
-                undefined.add(name)
-            elif kind == N_SECT:
-                defined[name] = (n_value, in_exec(n_value))
+            if n_type & N_EXT:
+                if kind == 0:
+                    undefined.add(name)
+                elif kind == N_SECT and n_value != 0:
+                    defined.setdefault(name, (n_value, in_exec(n_value)))
+            elif include_local and kind == N_SECT and n_value != 0:
+                local_defined.setdefault(name, (n_value, in_exec(n_value)))
+
+    if include_local:
+        for name, info in local_defined.items():
+            defined.setdefault(name, info)
 
     return defined, undefined, filesets if filetype == MH_FILESET else []
 
 
 def load_kernelcache_symbols(kc_path):
     buf = kc_path.read_bytes()
-    defined, _undef, filesets = parse_macho_symbols(buf, 0)
+    defined, _undef, filesets = parse_macho_symbols(buf, 0, include_local=True)
+    ext_defs = {}
     all_defs = dict(defined)
     for fileoff in filesets:
         try:
-            kdef, _kundef, _sub = parse_macho_symbols(buf, fileoff)
+            kdef_ext, _kundef, _sub = parse_macho_symbols(buf, fileoff, include_local=False)
+            kdef_all, _kundef2, _sub2 = parse_macho_symbols(buf, fileoff, include_local=True)
         except ValueError:
             continue
-        for name, info in kdef.items():
+        for name, info in kdef_ext.items():
+            ext_defs.setdefault(name, info)
+        for name, info in kdef_all.items():
             all_defs.setdefault(name, info)
+    for name, info in ext_defs.items():
+        all_defs[name] = info
     return all_defs
 
 
@@ -217,11 +231,43 @@ def render_bindings_asm(needed, kc_defs, slide):
     return ''.join(targets), ''.join(stubs), exec_count, data_count
 
 
+def patch_network_controller_header(header_path):
+    """Replace stale RESERVED 2..5 slots in copied IONetworkController.h for 26C5035r."""
+    text = header_path.read_text()
+    if 'networkInterfaceNotification(IONetworkInterface' in text:
+        return
+    replacements = {
+        2: 'virtual IOReturn outputStart(IONetworkInterface *interface, UInt32 options);',
+        3: 'virtual IOReturn setInputPacketPollingEnable(IONetworkInterface *interface, bool enable);',
+        4: 'virtual void pollInputPackets(IONetworkInterface *interface, UInt32 maxCount, IOMbufQueue *pollQueue, void *context);',
+        5: 'virtual IOReturn networkInterfaceNotification(IONetworkInterface *interface, UInt32 type, void *data);',
+    }
+    text, cls_count = re.subn(
+        r'(?m)^(class\s+IONetworkController\b)',
+        r'class IOMbufQueue;\n\1',
+        text,
+        count=1,
+    )
+    if cls_count != 1:
+        raise SystemExit(f'build-orin-desktop-drivers.py: class IONetworkController not found in {header_path}')
+    for slot, decl in replacements.items():
+        pattern = rf'OSMetaClassDeclareReservedUnused\s*\(\s*IONetworkController\s*,\s*{slot}\s*\)\s*;'
+        new_text, count = re.subn(pattern, decl, text, count=1)
+        if count != 1:
+            raise SystemExit(
+                f'build-orin-desktop-drivers.py: expected RESERVED slot {slot} in {header_path} (matched {count})'
+            )
+        text = new_text
+    header_path.write_text(text)
+
+
 def prepare_network_headers(out_dir, net_headers_override, tree):
     inc_root = out_dir / 'net-headers/include'
     dst = inc_root / 'IOKit/network'
     tc_dst = inc_root / 'TargetConditionals.h'
-    if dst.is_dir() and (dst / 'IOEthernetController.h').is_file() and tc_dst.is_file():
+    ctrl_hdr = dst / 'IONetworkController.h'
+    if dst.is_dir() and (dst / 'IOEthernetController.h').is_file() and tc_dst.is_file() and ctrl_hdr.is_file():
+        patch_network_controller_header(ctrl_hdr)
         return inc_root
     candidates = []
     sdk_path = None
@@ -265,6 +311,9 @@ def prepare_network_headers(out_dir, net_headers_override, tree):
             )
         inc_root.mkdir(parents=True, exist_ok=True)
         shutil.copy2(tc_src, tc_dst)
+    if not ctrl_hdr.is_file():
+        raise SystemExit(f'build-orin-desktop-drivers.py: missing {ctrl_hdr}')
+    patch_network_controller_header(ctrl_hdr)
     return inc_root
 
 

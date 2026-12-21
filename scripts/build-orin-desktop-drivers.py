@@ -27,6 +27,13 @@ DEFAULT_UNIXNU = REPO.parent / 'UniXNU'
 
 EXPECTED_IOACCEL_META_SLID = 0xfffffff00cc22b38
 EXPECTED_SLIDE = 0x1f000000000
+PREFERRED_KEXTS = (
+    'com.apple.iokit.IOGraphicsFamily',
+    'com.apple.iokit.IOMobileGraphicsFamily',
+    'com.apple.iokit.IONetworkingFamily',
+    'com.apple.iokit.IOSurface',
+    'com.apple.iokit.IOAVFamily',
+)
 
 MH_MAGIC_64 = 0xfeedfacf
 MH_FILESET = 12
@@ -76,12 +83,13 @@ def _cstr(buf, off, end):
     return buf[off:nul].decode('utf-8', errors='replace')
 
 
-def parse_macho_symbols(buf, base_off=0, include_local=False):
-    """Return (defined: dict[str, tuple[int, bool]], undefined: set[str], filesets: list[int]).
+def parse_macho_symbols(buf, base_off=0, include_local=False, own_only=False):
+    """Return (defined: dict[str, tuple[int, bool]], undefined: set[str], filesets: list[tuple[str, int]]).
 
     Each defined entry maps symbol name -> (vmaddr, is_exec). Handles arm64e
     (masks cpusubtype low byte) and MH_FILESET containers. When include_local is
-    True, N_EXT definitions take precedence over non-N_EXT N_SECT symbols.
+    True, N_EXT definitions take precedence over non-N_EXT N_SECT symbols. When
+    own_only is True, keep only symbols inside this image's LC_SEGMENT_64 ranges.
     """
     magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = (
         struct.unpack_from('<IIIIIIII', buf, base_off)
@@ -92,6 +100,7 @@ def parse_macho_symbols(buf, base_off=0, include_local=False):
 
     pos = base_off + 32
     end = pos + sizeofcmds
+    all_ranges = []
     exec_ranges = []
     symtabs = []
     filesets = []
@@ -107,6 +116,8 @@ def parse_macho_symbols(buf, base_off=0, include_local=False):
             vmaddr, vmsize = struct.unpack_from('<QQ', buf, pos + 24)
             initprot = struct.unpack_from('<I', buf, pos + 60)[0]
             nsects = struct.unpack_from('<I', buf, pos + 64)[0]
+            if vmsize:
+                all_ranges.append((vmaddr, vmaddr + vmsize))
             if segname == '__TEXT_EXEC' or (initprot & VM_PROT_EXECUTE):
                 exec_ranges.append((vmaddr, vmaddr + vmsize))
             spos = pos + 72
@@ -122,12 +133,13 @@ def parse_macho_symbols(buf, base_off=0, include_local=False):
             symoff, nsyms, stroff, strsize = struct.unpack_from('<IIII', buf, pos + 8)
             symtabs.append((symoff, nsyms, stroff, strsize))
         elif cmd == LC_FILESET_ENTRY and cmdsize >= 32:
-            _vmaddr, fileoff = struct.unpack_from('<QQ', buf, pos + 8)
-            filesets.append(fileoff)
+            _vmaddr, fileoff, entry_id_off, _res = struct.unpack_from('<QQII', buf, pos + 8)
+            entry_id = _cstr(buf, pos + entry_id_off, pos + cmdsize) if entry_id_off < cmdsize else ''
+            filesets.append((entry_id, fileoff))
         pos += cmdsize
 
-    def in_exec(addr):
-        return any(lo <= addr < hi for lo, hi in exec_ranges)
+    def in_ranges(addr, ranges):
+        return any(lo <= addr < hi for lo, hi in ranges)
 
     defined = {}
     local_defined = {}
@@ -152,9 +164,13 @@ def parse_macho_symbols(buf, base_off=0, include_local=False):
                 if kind == 0:
                     undefined.add(name)
                 elif kind == N_SECT and n_value != 0:
-                    defined.setdefault(name, (n_value, in_exec(n_value)))
+                    if own_only and not in_ranges(n_value, all_ranges):
+                        continue
+                    defined.setdefault(name, (n_value, in_ranges(n_value, exec_ranges)))
             elif include_local and kind == N_SECT and n_value != 0:
-                local_defined.setdefault(name, (n_value, in_exec(n_value)))
+                if own_only and not in_ranges(n_value, all_ranges):
+                    continue
+                local_defined.setdefault(name, (n_value, in_ranges(n_value, exec_ranges)))
 
     if include_local:
         for name, info in local_defined.items():
@@ -164,23 +180,42 @@ def parse_macho_symbols(buf, base_off=0, include_local=False):
 
 
 def load_kernelcache_symbols(kc_path):
+    """Load fileset symbols prioritizing retained desktop families over DCP/other kexts."""
     buf = kc_path.read_bytes()
-    defined, _undef, filesets = parse_macho_symbols(buf, 0, include_local=True)
-    ext_defs = {}
-    all_defs = dict(defined)
-    for fileoff in filesets:
+    top_ext, _undef, filesets = parse_macho_symbols(buf, 0, include_local=False)
+    top_all, _undef2, _ = parse_macho_symbols(buf, 0, include_local=True)
+    preferred_set = set(PREFERRED_KEXTS)
+    preferred_ext = {}
+    preferred_local = {}
+    other_ext = dict(top_ext)
+    other_local = dict(top_all)
+
+    # Sort preferred kexts deterministically by PREFERRED_KEXTS order.
+    ordered = sorted(
+        filesets,
+        key=lambda item: (PREFERRED_KEXTS.index(item[0]) if item[0] in preferred_set else len(PREFERRED_KEXTS), item[0]),
+    )
+    for entry_id, fileoff in ordered:
         try:
-            kdef_ext, _kundef, _sub = parse_macho_symbols(buf, fileoff, include_local=False)
-            kdef_all, _kundef2, _sub2 = parse_macho_symbols(buf, fileoff, include_local=True)
+            kdef_ext, _u1, _s1 = parse_macho_symbols(buf, fileoff, include_local=False, own_only=True)
+            kdef_all, _u2, _s2 = parse_macho_symbols(buf, fileoff, include_local=True, own_only=True)
         except ValueError:
             continue
-        for name, info in kdef_ext.items():
-            ext_defs.setdefault(name, info)
-        for name, info in kdef_all.items():
-            all_defs.setdefault(name, info)
-    for name, info in ext_defs.items():
-        all_defs[name] = info
-    return all_defs
+        if entry_id in preferred_set:
+            for name, info in kdef_ext.items():
+                preferred_ext.setdefault(name, info)
+            for name, info in kdef_all.items():
+                preferred_local.setdefault(name, info)
+        else:
+            for name, info in kdef_ext.items():
+                other_ext.setdefault(name, info)
+            for name, info in kdef_all.items():
+                other_local.setdefault(name, info)
+
+    merged = {}
+    for layer in (other_local, other_ext, preferred_local, preferred_ext):
+        merged.update(layer)
+    return merged
 
 
 def compute_slide(kc_defs):

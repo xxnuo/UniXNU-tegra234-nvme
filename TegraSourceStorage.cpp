@@ -10,8 +10,9 @@
 //      fallback so unattended bring-up boots always return to Ubuntu Boot0001.
 //   3. After IOStorageFamily registers IOBlockStorageDevice, invoke the deferred
 //      metaclass constructors for IOBlockStorageDevice.cpp, TegraNvme.cpp, and
-//      NativeRamBlock.cpp exactly once, then bootstrap TegraNvmeController and
-//      (when /chosen/memory-map provides a RAMDisk seed) NativeRamBlock.
+//      NativeRamBlock.cpp exactly once, invoke weak orin_register_prng_sysctl(),
+//      then bootstrap TegraNvmeController and (when /chosen/memory-map provides
+//      a RAMDisk seed) NativeRamBlock.
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -31,137 +32,20 @@ extern kmod_info_t g_kernel_kmod_info;
 const OSMetaClass *native_source_storage_parent(void);
 bool tegra_nvme_bootstrap_controller(IOService *provider);
 
-// AppleKeyStoreState (drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp) callbacks.
-bool native_aks_state_enabled(void);
-uint32_t native_aks_lock_state(void);
-int native_aks_per_user_not_found(void);
-int native_aks_soft_screen_lock(void);
-int native_aks_ref_key_enabled(void);
-void native_keyevents_open_refused(void);
-void native_aks_opened(void);
-void native_aks_call(uint32_t selector, int32_t result);
-void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result);
-size_t native_aks_device_id(uint8_t *out, size_t capacity);
-
 // Deferred constructors globalized by llvm-objcopy in scripts/build-tegra-nvme-storage.py.
 // On Darwin Mach-O, __asm__ names omit automatic C underscore prepending, so two leading
 // underscores match llvm-objcopy's raw Mach-O symbol __GLOBAL__sub_I_<file>.
 void tegra_sub_i_ioblock(void) __asm("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 void tegra_sub_i_nvme(void) __asm("__GLOBAL__sub_I_TegraNvme.cpp");
 void tegra_sub_i_ramblock(void) __asm("__GLOBAL__sub_I_NativeRamBlock.cpp");
-void tegra_sub_i_eth(void) __asm("__GLOBAL__sub_I_OrinStubEthernet.cpp");
-void tegra_sub_i_cpumetal(void) __asm("__GLOBAL__sub_I_OrinCpuMetal.cpp");
-void tegra_sub_i_display(void) __asm("__GLOBAL__sub_I_OrinDisplay.cpp");
 void orin_register_prng_sysctl(void) __attribute__((weak, visibility("hidden")));
 
 volatile uint32_t tegra_source_storage_state = 0;
 volatile uint32_t tegra_nvme_autoreset_armed = 0;
 volatile uint32_t tegra_nvme_autoreset_seconds = 0;
-volatile uint32_t tegra_aks_started = 0;
-volatile uint32_t tegra_aks_opened = 0;
-volatile uint32_t tegra_aks_open_refused = 0;
-volatile uint64_t tegra_aks_calls = 0;
-volatile uint64_t tegra_aks_errors = 0;
-volatile uint32_t tegra_aks_last_selector = 0;
-volatile int32_t tegra_aks_last_result = 0;
-volatile uint32_t tegra_aks_last_in_count = 0;
-volatile uint64_t tegra_aks_last_in0 = 0;
 }
 
-// Hidden weak default overridden strongly when libAppleKeyStoreState.a is linked.
-extern "C" __attribute__((weak, visibility("hidden"))) IOService *native_keyevents_allocate(void) {
-  return nullptr;
-}
 extern "C" __attribute__((weak, visibility("hidden"))) void orin_register_prng_sysctl(void) {}
-
-extern "C" bool native_aks_state_enabled(void) {
-  uint32_t val = 1U;
-  PE_parse_boot_argn("aks", &val, sizeof(val));
-  return val != 0U;
-}
-
-extern "C" uint32_t native_aks_lock_state(void) { return 0U; }
-extern "C" int native_aks_per_user_not_found(void) { return 1; }
-extern "C" int native_aks_soft_screen_lock(void) { return 1; }
-
-extern "C" int native_aks_ref_key_enabled(void) {
-  uint32_t val = 0U;
-  PE_parse_boot_argn("aks-refkey", &val, sizeof(val));
-  return val != 0U ? 1 : 0;
-}
-
-extern "C" void native_keyevents_open_refused(void) {
-  const uint32_t count = __atomic_add_fetch(&tegra_aks_open_refused, 1U, __ATOMIC_RELAXED);
-  if (count == 1U) {
-    kprintf("TegraSourceStorage: AppleKeyStore open refused (aks=%u)\n",
-            native_aks_state_enabled() ? 1U : 0U);
-  }
-}
-
-extern "C" void native_aks_opened(void) {
-  const uint32_t count = __atomic_add_fetch(&tegra_aks_opened, 1U, __ATOMIC_RELAXED);
-  if (count == 1U) {
-    kprintf("TegraSourceStorage: AppleKeyStore user client opened\n");
-  }
-}
-
-extern "C" void native_aks_call(uint32_t selector, int32_t result) {
-  __atomic_fetch_add(&tegra_aks_calls, 1ULL, __ATOMIC_RELAXED);
-  __atomic_store_n(&tegra_aks_last_selector, selector, __ATOMIC_RELAXED);
-  __atomic_store_n(&tegra_aks_last_result, result, __ATOMIC_RELAXED);
-  if (result != 0) {
-    __atomic_fetch_add(&tegra_aks_errors, 1ULL, __ATOMIC_RELAXED);
-  }
-}
-
-extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count,
-                                       uint64_t scalar_in0, int32_t result) {
-  __atomic_store_n(&tegra_aks_last_selector, selector, __ATOMIC_RELAXED);
-  __atomic_store_n(&tegra_aks_last_in_count, scalar_in_count, __ATOMIC_RELAXED);
-  __atomic_store_n(&tegra_aks_last_in0, scalar_in0, __ATOMIC_RELAXED);
-  __atomic_store_n(&tegra_aks_last_result, result, __ATOMIC_RELAXED);
-}
-
-extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
-  if (!out || capacity == 0U) return 0U;
-  static uint8_t cachedId[32];
-  static uint32_t initState = 0U; // 0 = empty, 1 = initializing, 2 = ready
-  if (__atomic_load_n(&initState, __ATOMIC_ACQUIRE) != 2U) {
-    uint32_t expected = 0U;
-    if (__atomic_compare_exchange_n(&initState, &expected, 1U, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-      static const uint8_t kPrefix[24] = {
-          'U', 'n', 'i', 'X', 'N', 'U', '-', 'T', 'e', 'g', 'r', 'a',
-          '2', '3', '4', '-', 'O', 'r', 'i', 'n', '-', 'A', 'K', 'S',
-      };
-      static const uint8_t kFallbackChipId[8] = {
-          'T', '2', '3', '4', 'O', 'R', 'I', 'N',
-      };
-      for (size_t i = 0; i < sizeof(kPrefix); ++i) cachedId[i] = kPrefix[i];
-      for (size_t i = 0; i < sizeof(kFallbackChipId); ++i) {
-        cachedId[sizeof(kPrefix) + i] = kFallbackChipId[i];
-      }
-      if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-        OSData *chipId = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-        if (chipId && chipId->getLength() == 8U && chipId->getBytesNoCopy()) {
-          const uint8_t *raw = static_cast<const uint8_t *>(chipId->getBytesNoCopy());
-          for (size_t i = 0; i < 8U; ++i) cachedId[sizeof(kPrefix) + i] = raw[i];
-        }
-        chosen->release();
-      }
-      __atomic_store_n(&initState, 2U, __ATOMIC_RELEASE);
-    } else {
-      while (__atomic_load_n(&initState, __ATOMIC_ACQUIRE) != 2U) {
-#if defined(__aarch64__)
-        __asm__ volatile("yield" ::: "memory");
-#endif
-      }
-    }
-  }
-  const size_t n = capacity < sizeof(cachedId) ? capacity : sizeof(cachedId);
-  for (size_t i = 0; i < n; ++i) out[i] = cachedId[i];
-  return n;
-}
 
 extern "C" const OSMetaClass *native_source_storage_parent(void) {
   const OSSymbol *name = OSSymbol::withCString("IOBlockStorageDevice");
@@ -175,46 +59,8 @@ namespace {
 
 static uint32_t gLateInitDone = 0;
 static uint32_t gWorkerStarted = 0;
-static uint32_t gAksStarted = 0;
 static uint32_t gPrngSysctlDone = 0;
 static thread_call_t gAutoresetCall = nullptr;
-
-static void startAppleKeyStore(IOService *provider) {
-  IOService *aksParent = IOService::getResourceService();
-  if (!aksParent) aksParent = provider;
-  if (!aksParent) return;
-  if (__atomic_exchange_n(&gAksStarted, 1U, __ATOMIC_ACQ_REL) != 0U) {
-    return;
-  }
-  IOService *aks = native_keyevents_allocate();
-  if (!aks) {
-    kprintf("TegraSourceStorage: AppleKeyStoreState not linked\n");
-    return;
-  }
-  if (!aks->init(nullptr)) {
-    kprintf("TegraSourceStorage: AppleKeyStore init failed\n");
-    aks->release();
-    return;
-  }
-  aks->setProperty("NativeSandboxGrantProcess", "contextstored,audiomxd");
-  if (!aks->attach(aksParent)) {
-    kprintf("TegraSourceStorage: AppleKeyStore attach failed\n");
-    aks->release();
-    return;
-  }
-  if (!aks->start(aksParent)) {
-    kprintf("TegraSourceStorage: AppleKeyStore start failed\n");
-    aks->detach(aksParent);
-    aks->release();
-    return;
-  }
-  aks->release(); // retained by parent attachment
-  tegra_aks_started = 1U;
-  kprintf("TegraSourceStorage: AppleKeyStore started on %s (aks=%u refkey=%d)\n",
-          aksParent->getName(), native_aks_state_enabled() ? 1U : 0U, native_aks_ref_key_enabled());
-  IOLog("TegraSourceStorage: AppleKeyStore started on %s (aks=%u refkey=%d)\n",
-        aksParent->getName(), native_aks_state_enabled() ? 1U : 0U, native_aks_ref_key_enabled());
-}
 
 static void psciSystemResetFallback() {
 #if defined(__aarch64__)
@@ -284,45 +130,6 @@ static void startLateRamBlock(IOService *provider) {
   OSSafeReleaseNULL(obj);
 }
 
-static const OSMetaClass *waitForMetaClass(const char *className, unsigned maxAttempts = 200U) {
-  const OSSymbol *sym = OSSymbol::withCString(className);
-  if (!sym) return nullptr;
-  const OSMetaClass *meta = nullptr;
-  for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
-    meta = OSMetaClass::getMetaClassWithName(sym);
-    if (meta) break;
-    IOSleep(10);
-  }
-  sym->release();
-  return meta;
-}
-
-// Returns a retained IOService* on success (already attached and started on parent), or nullptr.
-static IOService *startLateService(const char *className, IOService *parent) {
-  if (!className || !parent) return nullptr;
-  OSObject *obj = OSMetaClass::allocClassWithName(className);
-  IOService *svc = OSDynamicCast(IOService, obj);
-  if (!svc) {
-    kprintf("TegraSourceStorage: class %s absent\n", className);
-    OSSafeReleaseNULL(obj);
-    return nullptr;
-  }
-  if (!svc->init(nullptr) || !svc->attach(parent)) {
-    kprintf("TegraSourceStorage: %s init/attach failed\n", className);
-    svc->release();
-    return nullptr;
-  }
-  if (!svc->start(parent)) {
-    kprintf("TegraSourceStorage: %s start failed\n", className);
-    svc->detach(parent);
-    svc->release();
-    return nullptr;
-  }
-  kprintf("TegraSourceStorage: %s started on %s\n", className, parent->getName());
-  IOLog("TegraSourceStorage: %s started on %s\n", className, parent->getName());
-  return svc;
-}
-
 static void bootstrapWorker(void *context, wait_result_t) {
   IOService *provider = static_cast<IOService *>(context);
   tegra_source_storage_state = 2;
@@ -343,31 +150,6 @@ static void bootstrapWorker(void *context, wait_result_t) {
     return;
   }
 
-  // Load desktop families BEFORE the single preModLoad/postModLoad batch and BEFORE
-  // tegra_nvme_bootstrap_controller() triggers concurrent AppleAPFS matching under SMP.
-  uint32_t desktopEnabled = 1U;
-  PE_parse_boot_argn("orin-desktop", &desktopEnabled, sizeof(desktopEnabled));
-  bool haveEth = false, haveAccel = false, haveFb = false;
-  if (desktopEnabled) {
-    const OSReturn netRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
-    haveEth = waitForMetaClass("IOEthernetController") != nullptr;
-    if (!haveEth) {
-      kprintf("TegraSourceStorage: IOEthernetController absent (kext=%d)\n", int(netRc));
-    }
-    const OSReturn gfxRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-    const OSReturn surfRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
-    const OSReturn avRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
-    const OSReturn mobRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
-    haveAccel = waitForMetaClass("IOAccelerator") != nullptr;
-    haveFb = waitForMetaClass("IOMobileFramebufferLegacy") != nullptr;
-    if (!haveAccel || !haveFb) {
-      kprintf("TegraSourceStorage: desktop bases absent accel=%u fb=%u (gfx=%d surf=%d av=%d mob=%d)\n",
-              haveAccel ? 1U : 0U, haveFb ? 1U : 0U, int(gfxRc), int(surfRc), int(avRc), int(mobRc));
-    }
-  } else {
-    kprintf("TegraSourceStorage: orin-desktop disabled by boot-arg\n");
-  }
-
   if (__atomic_exchange_n(&gLateInitDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
     void *token = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!token) {
@@ -381,11 +163,6 @@ static void bootstrapWorker(void *context, wait_result_t) {
     tegra_sub_i_ioblock();
     tegra_sub_i_nvme();
     tegra_sub_i_ramblock();
-    if (haveEth) tegra_sub_i_eth();
-    if (haveAccel && haveFb) {
-      tegra_sub_i_cpumetal();
-      tegra_sub_i_display();
-    }
     const OSReturn postRc = OSMetaClass::postModLoad(token);
     if (postRc != kOSReturnSuccess) {
       kprintf("TegraSourceStorage: OSMetaClass::postModLoad failed (rc=%d)\n", int(postRc));
@@ -395,29 +172,7 @@ static void bootstrapWorker(void *context, wait_result_t) {
       thread_terminate(current_thread());
       return;
     }
-    kprintf("TegraSourceStorage: late metaclasses initialized (kext=%d eth=%u desktop=%u)\n",
-            int(loaded), haveEth ? 1U : 0U, (haveAccel && haveFb) ? 1U : 0U);
-  }
-
-  // Start desktop services before NVMe publishes partitions (avoids SMP races with AppleAPFS).
-  IOService *resParent = IOService::getResourceService();
-  if (!resParent) resParent = provider;
-  if (haveEth && resParent) {
-    IOService *eth = startLateService("OrinStubEthernet", resParent);
-    OSSafeReleaseNULL(eth);
-  }
-  if (haveAccel && haveFb && resParent) {
-    IOService *pvGpu = startLateService("AppleParavirtGPU", resParent);
-    IORegistryEntry *gpuNode = IORegistryEntry::fromPath("/arm-io/gpu", gIODTPlane);
-    IOService *gpuParent = OSDynamicCast(IOService, gpuNode);
-    IOService *accel = startLateService("XnuCpuMetalAccelerator", gpuParent ? gpuParent : provider);
-    OSSafeReleaseNULL(accel);
-    OSSafeReleaseNULL(gpuNode);
-    if (pvGpu) {
-      IOService *disp = startLateService("AppleParavirtDisplay", pvGpu);
-      OSSafeReleaseNULL(disp);
-      pvGpu->release();
-    }
+    kprintf("TegraSourceStorage: late metaclasses initialized (kext=%d)\n", int(loaded));
   }
 
   // Register kern.prng.user_reseed_count after corecrypto has initialized, before root mount.
@@ -448,7 +203,6 @@ OSDefineMetaClassAndStructors(TegraSourceStorage, IOService)
 bool TegraSourceStorage::start(IOService *provider) {
   if (!IOService::start(provider)) return false;
   armAutoresetOnce();
-  startAppleKeyStore(provider);
   if (__atomic_exchange_n(&gWorkerStarted, 1U, __ATOMIC_ACQ_REL) != 0U) {
     return true;
   }

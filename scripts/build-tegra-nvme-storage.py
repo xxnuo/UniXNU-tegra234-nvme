@@ -186,14 +186,6 @@ OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
 OSDefineOperatorMethods(IOBlockStorageDevice)
 '''))
 
-    ram = out / 'NativeRamBlock.cpp'
-    ram_orig = ram_src.read_text()
-    ram_limit_old = 'size>(UINT64_C(64)<<20)'
-    ram_limit_new = 'size>(UINT64_C(256)<<20)'
-    if ram_orig.count(ram_limit_old) != 1:
-        parser.error('NativeRamBlock.cpp GPU addon 64 MiB limit changed')
-    ram.write_text(ram_orig.replace(ram_limit_old, ram_limit_new))
-
     obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp = json.loads((obj / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     c_rec = json.loads((obj / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
@@ -220,7 +212,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
 
     # TegraSourceStorage.cpp keeps __DATA,__mod_init_func intact; the other three stay late.
     late_names = {'IOBlockStorageDevice.cpp', 'TegraNvme.cpp', 'NativeRamBlock.cpp'}
-    sources = [base, nvme_src, ram, source_storage_src, vr_src, vr_crypto, anchor]
+    sources = [base, nvme_src, ram_src, source_storage_src, vr_src, vr_crypto, anchor]
     objects = []
     inputs = {str(nvme_hdr): sha256_file(nvme_hdr)}
     objcopy = find_llvm_objcopy(util_mod)

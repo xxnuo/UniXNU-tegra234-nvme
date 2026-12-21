@@ -423,6 +423,7 @@ def main():
     build_mod = helper('source_compile', unixnu / 'scripts/build-sheng-source-drivers.py')
     target_mod = helper('source_target', unixnu / 'scripts/kernel_target.py')
     util_mod = helper('unixnu_util', unixnu / 'scripts/unixnu/util.py')
+    xnu_sym_mod = helper('xnu_symbols', unixnu / 'scripts/xnu_symbols.py')
     objcopy = find_llvm_objcopy(util_mod)
 
     out = tree / 'build/orin-desktop'
@@ -432,9 +433,6 @@ def main():
 
     obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp = json.loads((obj / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-    xnu_macho = obj / 'mach.development.bcm2837.unstripped.noctf'
-    if not xnu_macho.is_file():
-        parser.error(f'missing XNU kernel object for symbol check: {xnu_macho}')
 
     osx_hdr = out / 'macos-target.h'
     osx_hdr.write_text(
@@ -482,8 +480,9 @@ def main():
         late_objs.append(late)
         inputs[str(source)] = sha256_file(source)
 
-    xnu_defs, _xnu_undefs, _ = parse_macho_symbols(xnu_macho.read_bytes(), 0)
-    needed = local_undefs - local_defs - set(xnu_defs.keys())
+    # Use XNU's link.filelist objects (never the linked mach binary, which already embeds archives).
+    xnu_names = xnu_sym_mod.kernel_names(tree)
+    needed = local_undefs - local_defs - xnu_names
 
     kc_defs = load_kernelcache_symbols(kc_path)
     slide = compute_slide(kc_defs)

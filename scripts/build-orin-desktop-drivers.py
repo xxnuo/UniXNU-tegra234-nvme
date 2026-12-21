@@ -242,14 +242,15 @@ def patch_network_controller_header(header_path):
         4: 'virtual void pollInputPackets(IONetworkInterface *interface, UInt32 maxCount, IOMbufQueue *pollQueue, void *context);',
         5: 'virtual IOReturn networkInterfaceNotification(IONetworkInterface *interface, UInt32 type, void *data);',
     }
-    text, cls_count = re.subn(
-        r'(?m)^(class\s+IONetworkController\b)',
-        r'class IOMbufQueue;\n\1',
-        text,
-        count=1,
-    )
-    if cls_count != 1:
-        raise SystemExit(f'build-orin-desktop-drivers.py: class IONetworkController not found in {header_path}')
+    if not re.search(r'\b(?:struct|class)\s+IOMbufQueue\s*;', text):
+        text, cls_count = re.subn(
+            r'(?m)^(class\s+(?:__exported\s+)?IONetworkController\b)',
+            r'struct IOMbufQueue;\n\1',
+            text,
+            count=1,
+        )
+        if cls_count != 1:
+            raise SystemExit(f'build-orin-desktop-drivers.py: class IONetworkController not found in {header_path}')
     for slot, decl in replacements.items():
         pattern = rf'OSMetaClassDeclareReservedUnused\s*\(\s*IONetworkController\s*,\s*{slot}\s*\)\s*;'
         new_text, count = re.subn(pattern, decl, text, count=1)

@@ -177,8 +177,6 @@ static uint32_t gLateInitDone = 0;
 static uint32_t gWorkerStarted = 0;
 static uint32_t gAksStarted = 0;
 static uint32_t gPrngSysctlDone = 0;
-static uint32_t gEthInitDone = 0;
-static uint32_t gDesktopInitDone = 0;
 static thread_call_t gAutoresetCall = nullptr;
 
 static void startAppleKeyStore(IOService *provider) {
@@ -299,24 +297,6 @@ static const OSMetaClass *waitForMetaClass(const char *className, unsigned maxAt
   return meta;
 }
 
-static bool runLateInit(const char *label, void (*fn0)(void), void (*fn1)(void)) {
-  void *token = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-  if (!token) {
-    kprintf("TegraSourceStorage: preModLoad failed for %s\n", label);
-    IOLog("TegraSourceStorage: preModLoad failed for %s\n", label);
-    return false;
-  }
-  if (fn0) fn0();
-  if (fn1) fn1();
-  const OSReturn postRc = OSMetaClass::postModLoad(token);
-  if (postRc != kOSReturnSuccess) {
-    kprintf("TegraSourceStorage: postModLoad failed for %s (rc=%d)\n", label, int(postRc));
-    IOLog("TegraSourceStorage: postModLoad failed for %s (rc=%d)\n", label, int(postRc));
-    return false;
-  }
-  return true;
-}
-
 // Returns a retained IOService* on success (already attached and started on parent), or nullptr.
 static IOService *startLateService(const char *className, IOService *parent) {
   if (!className || !parent) return nullptr;
@@ -343,57 +323,6 @@ static IOService *startLateService(const char *className, IOService *parent) {
   return svc;
 }
 
-static void startOrinDesktop(IOService *provider) {
-  uint32_t enabled = 1U;
-  PE_parse_boot_argn("orin-desktop", &enabled, sizeof(enabled));
-  if (!enabled) {
-    kprintf("TegraSourceStorage: orin-desktop disabled by boot-arg\n");
-    return;
-  }
-  IOService *resParent = IOService::getResourceService();
-  if (!resParent) resParent = provider;
-  if (!resParent) return;
-
-  // 1. Stub Ethernet (en0) for IOTimeSyncClockManager -> clocksyncd -> WindowServer.
-  const OSReturn netRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
-  if (waitForMetaClass("IOEthernetController")) {
-    if (__atomic_exchange_n(&gEthInitDone, 1U, __ATOMIC_ACQ_REL) == 0U &&
-        runLateInit("OrinStubEthernet", tegra_sub_i_eth, nullptr)) {
-      IOService *eth = startLateService("OrinStubEthernet", resParent);
-      OSSafeReleaseNULL(eth);
-    }
-  } else {
-    kprintf("TegraSourceStorage: IOEthernetController absent (kext=%d)\n", int(netRc));
-  }
-
-  // 2. Display + CPU Metal accelerator (requires IOGraphicsFamily, IOSurface, IOAVFamily, IOMobileGraphicsFamily).
-  const OSReturn gfxRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-  const OSReturn surfRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
-  const OSReturn avRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
-  const OSReturn mobRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
-  const bool haveAccel = waitForMetaClass("IOAccelerator") != nullptr;
-  const bool haveFb = waitForMetaClass("IOMobileFramebufferLegacy") != nullptr;
-  if (!haveAccel || !haveFb) {
-    kprintf("TegraSourceStorage: desktop bases absent accel=%u fb=%u (gfx=%d surf=%d av=%d mob=%d)\n",
-            haveAccel ? 1U : 0U, haveFb ? 1U : 0U, int(gfxRc), int(surfRc), int(avRc), int(mobRc));
-    return;
-  }
-  if (__atomic_exchange_n(&gDesktopInitDone, 1U, __ATOMIC_ACQ_REL) != 0U) return;
-  if (!runLateInit("OrinDesktop", tegra_sub_i_cpumetal, tegra_sub_i_display)) return;
-
-  IOService *pvGpu = startLateService("AppleParavirtGPU", resParent);
-  IORegistryEntry *gpuNode = IORegistryEntry::fromPath("/arm-io/gpu", gIODTPlane);
-  IOService *gpuParent = OSDynamicCast(IOService, gpuNode);
-  IOService *accel = startLateService("XnuCpuMetalAccelerator", gpuParent ? gpuParent : provider);
-  OSSafeReleaseNULL(accel);
-  OSSafeReleaseNULL(gpuNode);
-  if (pvGpu) {
-    IOService *disp = startLateService("AppleParavirtDisplay", pvGpu);
-    OSSafeReleaseNULL(disp);
-    pvGpu->release();
-  }
-}
-
 static void bootstrapWorker(void *context, wait_result_t) {
   IOService *provider = static_cast<IOService *>(context);
   tegra_source_storage_state = 2;
@@ -414,6 +343,31 @@ static void bootstrapWorker(void *context, wait_result_t) {
     return;
   }
 
+  // Load desktop families BEFORE the single preModLoad/postModLoad batch and BEFORE
+  // tegra_nvme_bootstrap_controller() triggers concurrent AppleAPFS matching under SMP.
+  uint32_t desktopEnabled = 1U;
+  PE_parse_boot_argn("orin-desktop", &desktopEnabled, sizeof(desktopEnabled));
+  bool haveEth = false, haveAccel = false, haveFb = false;
+  if (desktopEnabled) {
+    const OSReturn netRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
+    haveEth = waitForMetaClass("IOEthernetController") != nullptr;
+    if (!haveEth) {
+      kprintf("TegraSourceStorage: IOEthernetController absent (kext=%d)\n", int(netRc));
+    }
+    const OSReturn gfxRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+    const OSReturn surfRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+    const OSReturn avRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
+    const OSReturn mobRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
+    haveAccel = waitForMetaClass("IOAccelerator") != nullptr;
+    haveFb = waitForMetaClass("IOMobileFramebufferLegacy") != nullptr;
+    if (!haveAccel || !haveFb) {
+      kprintf("TegraSourceStorage: desktop bases absent accel=%u fb=%u (gfx=%d surf=%d av=%d mob=%d)\n",
+              haveAccel ? 1U : 0U, haveFb ? 1U : 0U, int(gfxRc), int(surfRc), int(avRc), int(mobRc));
+    }
+  } else {
+    kprintf("TegraSourceStorage: orin-desktop disabled by boot-arg\n");
+  }
+
   if (__atomic_exchange_n(&gLateInitDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
     void *token = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!token) {
@@ -427,6 +381,11 @@ static void bootstrapWorker(void *context, wait_result_t) {
     tegra_sub_i_ioblock();
     tegra_sub_i_nvme();
     tegra_sub_i_ramblock();
+    if (haveEth) tegra_sub_i_eth();
+    if (haveAccel && haveFb) {
+      tegra_sub_i_cpumetal();
+      tegra_sub_i_display();
+    }
     const OSReturn postRc = OSMetaClass::postModLoad(token);
     if (postRc != kOSReturnSuccess) {
       kprintf("TegraSourceStorage: OSMetaClass::postModLoad failed (rc=%d)\n", int(postRc));
@@ -436,14 +395,40 @@ static void bootstrapWorker(void *context, wait_result_t) {
       thread_terminate(current_thread());
       return;
     }
-    kprintf("TegraSourceStorage: late storage metaclasses initialized (kext=%d)\n", int(loaded));
+    kprintf("TegraSourceStorage: late metaclasses initialized (kext=%d eth=%u desktop=%u)\n",
+            int(loaded), haveEth ? 1U : 0U, (haveAccel && haveFb) ? 1U : 0U);
+  }
+
+  // Start desktop services before NVMe publishes partitions (avoids SMP races with AppleAPFS).
+  IOService *resParent = IOService::getResourceService();
+  if (!resParent) resParent = provider;
+  if (haveEth && resParent) {
+    IOService *eth = startLateService("OrinStubEthernet", resParent);
+    OSSafeReleaseNULL(eth);
+  }
+  if (haveAccel && haveFb && resParent) {
+    IOService *pvGpu = startLateService("AppleParavirtGPU", resParent);
+    IORegistryEntry *gpuNode = IORegistryEntry::fromPath("/arm-io/gpu", gIODTPlane);
+    IOService *gpuParent = OSDynamicCast(IOService, gpuNode);
+    IOService *accel = startLateService("XnuCpuMetalAccelerator", gpuParent ? gpuParent : provider);
+    OSSafeReleaseNULL(accel);
+    OSSafeReleaseNULL(gpuNode);
+    if (pvGpu) {
+      IOService *disp = startLateService("AppleParavirtDisplay", pvGpu);
+      OSSafeReleaseNULL(disp);
+      pvGpu->release();
+    }
+  }
+
+  // Register kern.prng.user_reseed_count after corecrypto has initialized, before root mount.
+  if (__atomic_exchange_n(&gPrngSysctlDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
+    orin_register_prng_sysctl();
   }
 
   tegra_source_storage_state = 4;
   const bool nvmeOk = tegra_nvme_bootstrap_controller(provider);
   kprintf("TegraSourceStorage: TegraNvmeController bootstrap %s\n", nvmeOk ? "OK" : "skipped/failed");
   startLateRamBlock(provider);
-  startOrinDesktop(provider);
   tegra_source_storage_state = nvmeOk ? 5 : 6;
 
   if (provider) provider->release();
@@ -463,9 +448,6 @@ OSDefineMetaClassAndStructors(TegraSourceStorage, IOService)
 bool TegraSourceStorage::start(IOService *provider) {
   if (!IOService::start(provider)) return false;
   armAutoresetOnce();
-  if (__atomic_exchange_n(&gPrngSysctlDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
-    orin_register_prng_sysctl();
-  }
   startAppleKeyStore(provider);
   if (__atomic_exchange_n(&gWorkerStarted, 1U, __ATOMIC_ACQ_REL) != 0U) {
     return true;

@@ -49,9 +49,9 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity);
 void tegra_sub_i_ioblock(void) __asm("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 void tegra_sub_i_nvme(void) __asm("__GLOBAL__sub_I_TegraNvme.cpp");
 void tegra_sub_i_ramblock(void) __asm("__GLOBAL__sub_I_NativeRamBlock.cpp");
-void tegra_sub_i_eth(void) __asm("__GLOBAL__sub_I_OrinStubEthernet.cpp") __attribute__((weak, visibility("hidden")));
-void tegra_sub_i_cpumetal(void) __asm("__GLOBAL__sub_I_OrinCpuMetal.cpp") __attribute__((weak, visibility("hidden")));
-void tegra_sub_i_display(void) __asm("__GLOBAL__sub_I_OrinDisplay.cpp") __attribute__((weak, visibility("hidden")));
+void tegra_sub_i_eth(void) __asm("__GLOBAL__sub_I_OrinStubEthernet.cpp");
+void tegra_sub_i_cpumetal(void) __asm("__GLOBAL__sub_I_OrinCpuMetal.cpp");
+void tegra_sub_i_display(void) __asm("__GLOBAL__sub_I_OrinDisplay.cpp");
 void orin_register_prng_sysctl(void) __attribute__((weak, visibility("hidden")));
 
 volatile uint32_t tegra_source_storage_state = 0;
@@ -72,9 +72,6 @@ volatile uint64_t tegra_aks_last_in0 = 0;
 extern "C" __attribute__((weak, visibility("hidden"))) IOService *native_keyevents_allocate(void) {
   return nullptr;
 }
-extern "C" __attribute__((weak, visibility("hidden"))) void tegra_sub_i_eth(void) {}
-extern "C" __attribute__((weak, visibility("hidden"))) void tegra_sub_i_cpumetal(void) {}
-extern "C" __attribute__((weak, visibility("hidden"))) void tegra_sub_i_display(void) {}
 extern "C" __attribute__((weak, visibility("hidden"))) void orin_register_prng_sysctl(void) {}
 
 extern "C" bool native_aks_state_enabled(void) {

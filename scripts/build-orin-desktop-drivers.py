@@ -218,10 +218,13 @@ def render_bindings_asm(needed, kc_defs, slide):
 
 
 def prepare_network_headers(out_dir, net_headers_override, tree):
-    dst = out_dir / 'net-headers/include/IOKit/network'
-    if dst.is_dir() and (dst / 'IOEthernetController.h').is_file():
-        return out_dir / 'net-headers/include'
+    inc_root = out_dir / 'net-headers/include'
+    dst = inc_root / 'IOKit/network'
+    tc_dst = inc_root / 'TargetConditionals.h'
+    if dst.is_dir() and (dst / 'IOEthernetController.h').is_file() and tc_dst.is_file():
+        return inc_root
     candidates = []
+    sdk_path = None
     if net_headers_override:
         candidates.append(net_headers_override.resolve())
     candidates.append(tree / 'refer/IONetworkingFamily/IOKit/network')
@@ -229,7 +232,8 @@ def prepare_network_headers(out_dir, net_headers_override, tree):
         sdk = subprocess.check_output(
             ['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True
         ).strip()
-        candidates.append(Path(sdk) / 'System/Library/Frameworks/Kernel.framework/Headers/IOKit/network')
+        sdk_path = Path(sdk)
+        candidates.append(sdk_path / 'System/Library/Frameworks/Kernel.framework/Headers/IOKit/network')
     except (OSError, subprocess.CalledProcessError):
         pass
     src = next((c for c in candidates if c.is_dir() and (c / 'IOEthernetController.h').is_file()), None)
@@ -238,13 +242,30 @@ def prepare_network_headers(out_dir, net_headers_override, tree):
             'build-orin-desktop-drivers.py: IOEthernetController.h not found; checked:\n  ' +
             '\n  '.join(str(c) for c in candidates)
         )
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        if item.is_file() and item.suffix == '.h':
-            shutil.copy2(item, dst / item.name)
-    return out_dir / 'net-headers/include'
+    if not (dst.is_dir() and (dst / 'IOEthernetController.h').is_file()):
+        if dst.exists():
+            shutil.rmtree(dst)
+        dst.mkdir(parents=True, exist_ok=True)
+        for item in src.iterdir():
+            if item.is_file() and item.suffix == '.h':
+                shutil.copy2(item, dst / item.name)
+    if not tc_dst.is_file():
+        tc_candidates = []
+        if sdk_path:
+            tc_candidates.extend([
+                sdk_path / 'System/Library/Frameworks/Kernel.framework/Headers/TargetConditionals.h',
+                sdk_path / 'usr/include/TargetConditionals.h',
+            ])
+        tc_candidates.append(tree / '.cache/xnu-work/bsd/TargetConditionals.h')
+        tc_src = next((c for c in tc_candidates if c.is_file()), None)
+        if not tc_src:
+            raise SystemExit(
+                'build-orin-desktop-drivers.py: TargetConditionals.h not found; checked:\n  ' +
+                '\n  '.join(str(c) for c in tc_candidates)
+            )
+        inc_root.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tc_src, tc_dst)
+    return inc_root
 
 
 def find_kernelcache(override, tree, unixnu):

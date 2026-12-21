@@ -27,6 +27,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
 const OSMetaClass *native_source_storage_parent(void);
 bool tegra_nvme_bootstrap_controller(IOService *provider);
 
@@ -145,7 +146,7 @@ static void bootstrapWorker(void *context, wait_result_t) {
   }
 
   if (__atomic_exchange_n(&gLateInitDone, 1U, __ATOMIC_ACQ_REL) == 0U) {
-    void *token = OSMetaClass::preModLoad("com.unixnu.TegraSourceStorage");
+    void *token = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!token) {
       kprintf("TegraSourceStorage: OSMetaClass::preModLoad failed\n");
       IOLog("TegraSourceStorage: OSMetaClass::preModLoad failed\n");

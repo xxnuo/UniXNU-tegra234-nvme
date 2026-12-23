@@ -1283,6 +1283,7 @@ struct IoSlotTable {
     bool done = false;
     bool ok = false;
     uint8_t postIdx = 0xffU;
+    uint8_t stage = 0; // 1=small, 2=zc, 3=post, 4=submitted, 5=read_copy
     uint16_t cid = 0;
     uint64_t lba = 0;
     uint32_t count = 0;

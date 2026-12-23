@@ -780,7 +780,12 @@ bool TegraNvmeController::submitAndPollLocked(QueueState &q, const Sqe &sqe, Cqe
       if (q.cqHead == 0U) q.cqPhase ^= 1U;
       writeReg32(q.cqDoorbellOff, q.cqHead);
       if (outCqe) *outCqe = snap;
-      return snap.cid == sqe.cid && snap.ok();
+      if (snap.cid != sqe.cid) {
+        // Quiesce on CID mismatch so an uncollected DMA can never hit freed caller memory.
+        quiesceLocked();
+        return false;
+      }
+      return snap.ok();
     }
     if (mach_absolute_time() >= deadline) {
       // Quiesce controller on timeout so a late completion cannot desynchronize queue state.
@@ -2256,9 +2261,10 @@ void TegraNvmeController::publishWindows() {
     void *viewPtr = nullptr;
 #endif
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !defined(TEGRA_ALLOW_EMPTY_POLICY)
-    IOLockLock(ioLock);
-    const bool vrOk = loadWindowVerificationLocked(*win, bundlePtr, &storage, &storageBytes, &envelopeBytes, viewPtr);
-    IOLockUnlock(ioLock);
+    const bool drained = acquireAllExclusive();
+    if (drained) ioQ = channels[0].q;
+    const bool vrOk = drained && loadWindowVerificationLocked(*win, bundlePtr, &storage, &storageBytes, &envelopeBytes, viewPtr);
+    if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
     if (!vrOk) {
       NVME_LOG("window %s: verification setup failed; skipped\n", win->name);
       continue;

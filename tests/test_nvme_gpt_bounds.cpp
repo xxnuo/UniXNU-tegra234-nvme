@@ -648,6 +648,59 @@ void testPcieC4GuardsAndBar0() {
   printf("PASS: testPcieC4GuardsAndBar0\n");
 }
 
+void testIoSlotTable() {
+  IoSlotTable tbl;
+  assert(tbl.inFlight == 0 && tbl.submittedCount == 0 && tbl.postedInFlight == 0 && !tbl.postFailed);
+
+  const uint8_t pb0 = tbl.allocPostBuf();
+  const uint8_t pb1 = tbl.allocPostBuf();
+  assert(pb0 == 0 && pb1 == 1);
+  const uint32_t s0 = tbl.allocSlot(true, 100, 8, pb0);
+  const uint32_t s1 = tbl.allocSlot(true, 108, 8, pb1);
+  assert(s0 == 0 && s1 == 1 && tbl.inFlight == 2 && tbl.postedInFlight == 2 && tbl.submittedCount == 0);
+  tbl.markSubmitted(s0, 10);
+  tbl.markSubmitted(s1, 11);
+  assert(tbl.submittedCount == 2 && tbl.cidInUse(10) && !tbl.cidInUse(99));
+  assert(tbl.overlapsPosted(100, 1) && tbl.overlapsPosted(107, 2) && tbl.overlapsPosted(115, 1));
+  assert(!tbl.overlapsPosted(116, 4) && !tbl.overlapsPosted(90, 10) && !tbl.overlapsPosted(5, 0));
+
+  const uint32_t r0 = tbl.allocSlot(false, 500, 8, 0xffU);
+  tbl.markSubmitted(r0, 12);
+  assert(tbl.inFlight == 3 && tbl.submittedCount == 3 && tbl.firstWaitingSubmittedSlot() == r0);
+
+  uint32_t outIdx = 0;
+  bool wasPosted = false;
+  assert(tbl.completeCid(10, true, &outIdx, &wasPosted) && outIdx == s0 && wasPosted);
+  assert(tbl.inFlight == 2 && tbl.postedInFlight == 1 && tbl.submittedCount == 2);
+  assert(!tbl.overlapsPosted(100, 8) && tbl.overlapsPosted(108, 8));
+  assert(tbl.allocPostBuf() == pb0);
+
+  assert(tbl.completeCid(12, true, &outIdx, &wasPosted) && outIdx == r0 && !wasPosted);
+  assert(tbl.slots[r0].used && tbl.slots[r0].done && tbl.slots[r0].ok && tbl.submittedCount == 1);
+  tbl.releaseSlot(r0);
+  assert(tbl.inFlight == 1 && !tbl.slots[r0].used);
+
+  assert(!tbl.completeCid(99, true, &outIdx, &wasPosted) && tbl.postFailed);
+
+  IoSlotTable f;
+  for (uint32_t i = 0; i < kPostSlots; ++i) {
+    const uint8_t pb = f.allocPostBuf();
+    assert(pb == i);
+    const uint32_t si = f.allocSlot(true, i * 16ULL, 16, pb);
+    f.markSubmitted(si, uint16_t(i + 1U));
+  }
+  assert(f.allPostBufsUsed() && f.allocPostBuf() == 0xffU);
+  const uint32_t wr = f.allocSlot(false, 9000, 8, 0xffU);
+  f.markSubmitted(wr, 50);
+  assert(f.completeCid(3, false, &outIdx, &wasPosted) && f.postFailed && wasPosted);
+  f.abandonAll();
+  assert(f.postedInFlight == 0 && f.submittedCount == 0 && f.postBufMask == 0 && f.postFailed);
+  assert(f.inFlight == 1 && f.slots[wr].used && f.slots[wr].done && !f.slots[wr].ok);
+  f.releaseSlot(wr);
+  assert(f.inFlight == 0);
+  printf("PASS: testIoSlotTable\n");
+}
+
 } // namespace
 
 int main() {
@@ -658,6 +711,7 @@ int main() {
   testNvmeWireEncoders();
   testVrootBundleAndShngRootV2();
   testPcieC4GuardsAndBar0();
+  testIoSlotTable();
   printf("ALL TESTS PASSED\n");
   return 0;
 }

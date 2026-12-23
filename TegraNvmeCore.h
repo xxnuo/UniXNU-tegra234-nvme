@@ -1235,4 +1235,156 @@ inline bool translateAdtArmIoReg(const uint8_t *regBytes, size_t regLen,
   return true;
 }
 
+// Unified concurrent I/O slot table (shared by posted write-back writes and concurrent
+// foreground reads/writes on ioQ). Tracks LBA ranges so non-overlapping reads/writes run
+// concurrently in hardware (up to kIoQueueDepth), while overlapping posted writes order safely.
+static constexpr uint32_t kPostSlots = 8U;
+static constexpr uint32_t kPostSlotBytes = 256U * 1024U;
+static constexpr uint32_t kSmallDmaBytes = 16U * 1024U;
+
+struct IoSlotTable {
+  struct Slot {
+    bool used = false;
+    bool submitted = false;
+    bool isPosted = false;
+    bool done = false;
+    bool ok = false;
+    uint8_t postIdx = 0xffU;
+    uint16_t cid = 0;
+    uint64_t lba = 0;
+    uint32_t count = 0;
+  };
+  Slot slots[kIoQueueDepth] = {};
+  uint32_t inFlight = 0;
+  uint32_t submittedCount = 0;
+  uint32_t postedInFlight = 0;
+  uint32_t postBufMask = 0;
+  bool postFailed = false; // sticky: a posted write failed, unknown CID, or controller quiesced
+
+  static bool rangesOverlap(uint64_t aLba, uint32_t aCnt, uint64_t bLba, uint32_t bCnt) {
+    if (!aCnt || !bCnt) return false;
+    const uint64_t aEnd = aLba <= UINT64_MAX - aCnt ? aLba + aCnt : UINT64_MAX;
+    const uint64_t bEnd = bLba <= UINT64_MAX - bCnt ? bLba + bCnt : UINT64_MAX;
+    return aLba < bEnd && bLba < aEnd;
+  }
+
+  bool overlapsPosted(uint64_t lba, uint32_t count) const {
+    if (!postedInFlight || !count) return false;
+    for (const Slot &s : slots) {
+      if (s.used && s.isPosted && rangesOverlap(lba, count, s.lba, s.count)) return true;
+    }
+    return false;
+  }
+
+  bool allPostBufsUsed() const {
+    return (postBufMask & ((1U << kPostSlots) - 1U)) == ((1U << kPostSlots) - 1U);
+  }
+
+  uint8_t allocPostBuf() {
+    for (uint8_t i = 0; i < kPostSlots; ++i) {
+      if (!(postBufMask & (1U << i))) {
+        postBufMask |= (1U << i);
+        return i;
+      }
+    }
+    return 0xffU;
+  }
+
+  uint32_t allocSlot(bool isPosted, uint64_t lba, uint32_t count, uint8_t postIdx) {
+    for (uint32_t i = 0; i < kIoQueueDepth; ++i) {
+      Slot &s = slots[i];
+      if (s.used) continue;
+      s = {};
+      s.used = true;
+      s.isPosted = isPosted;
+      s.postIdx = postIdx;
+      s.lba = lba;
+      s.count = count;
+      ++inFlight;
+      if (isPosted) ++postedInFlight;
+      return i;
+    }
+    return kIoQueueDepth;
+  }
+
+  void markSubmitted(uint32_t idx, uint16_t cid) {
+    if (idx >= kIoQueueDepth || !slots[idx].used || slots[idx].submitted) return;
+    slots[idx].cid = cid;
+    slots[idx].submitted = true;
+    ++submittedCount;
+  }
+
+  void releaseSlot(uint32_t idx) {
+    if (idx >= kIoQueueDepth || !slots[idx].used) return;
+    Slot &s = slots[idx];
+    if (s.submitted) --submittedCount;
+    if (s.isPosted) {
+      if (s.postIdx < kPostSlots) postBufMask &= ~(1U << s.postIdx);
+      --postedInFlight;
+    }
+    s = {};
+    --inFlight;
+  }
+
+  bool cidInUse(uint16_t cid) const {
+    for (const Slot &s : slots) {
+      if (s.used && s.submitted && s.cid == cid) return true;
+    }
+    return false;
+  }
+
+  bool completeCid(uint16_t cid, bool ok, uint32_t *outIdx, bool *outWasPosted) {
+    if (outIdx) *outIdx = kIoQueueDepth;
+    if (outWasPosted) *outWasPosted = false;
+    for (uint32_t i = 0; i < kIoQueueDepth; ++i) {
+      Slot &s = slots[i];
+      if (!s.used || !s.submitted || s.cid != cid) continue;
+      if (outIdx) *outIdx = i;
+      if (outWasPosted) *outWasPosted = s.isPosted;
+      if (s.isPosted) {
+        if (!ok) postFailed = true;
+        releaseSlot(i);
+      } else {
+        s.submitted = false;
+        --submittedCount;
+        s.done = true;
+        s.ok = ok;
+      }
+      return true;
+    }
+    postFailed = true;
+    return false;
+  }
+
+  uint32_t firstWaitingSubmittedSlot() const {
+    for (uint32_t i = 0; i < kIoQueueDepth; ++i) {
+      const Slot &s = slots[i];
+      if (s.used && s.submitted && !s.isPosted && !s.done) return i;
+    }
+    return kIoQueueDepth;
+  }
+
+  void abandonAll() {
+    for (uint32_t i = 0; i < kIoQueueDepth; ++i) {
+      Slot &s = slots[i];
+      if (!s.used) continue;
+      if (s.isPosted) {
+        if (s.postIdx < kPostSlots) postBufMask &= ~(1U << s.postIdx);
+        s = {};
+      } else {
+        s.submitted = false;
+        s.done = true;
+        s.ok = false;
+      }
+    }
+    submittedCount = 0;
+    postedInFlight = 0;
+    postBufMask = 0;
+    uint32_t rem = 0;
+    for (const Slot &s : slots) if (s.used) ++rem;
+    inFlight = rem;
+    postFailed = true;
+  }
+};
+
 } // namespace tegra_nvme

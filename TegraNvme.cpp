@@ -118,6 +118,58 @@ inline void dcacheCleanInvalidateRange(void *ptr, size_t bytes) {
   dmaFullBarrier();
 }
 
+// Safe only for line-aligned ranges guaranteed to hold no dirty CPU cache lines
+// (e.g. post-DMA read buffers already cleaned before DMA, or CPU-read-only CQ pages).
+inline void dcacheInvalidateRange(void *ptr, size_t bytes) {
+  if (!ptr || !bytes) return;
+#if defined(__aarch64__)
+  const size_t line = dcacheLineSize();
+  const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+  if (((start | bytes) & (line - 1U)) != 0U) {
+    dcacheCleanInvalidateRange(ptr, bytes);
+    return;
+  }
+  const uintptr_t end = start + bytes;
+  for (uintptr_t cur = start; cur < end; cur += line) {
+    __asm__ volatile("dc ivac, %0" : : "r"(cur) : "memory");
+  }
+#else
+  (void)ptr;
+  (void)bytes;
+#endif
+  dmaFullBarrier();
+}
+
+inline void cqeInvalidateLine(const void *cqePtr) {
+#if defined(__aarch64__)
+  const size_t line = dcacheLineSize();
+  const uintptr_t cur = reinterpret_cast<uintptr_t>(cqePtr) & ~(line - 1U);
+  __asm__ volatile("dc ivac, %0" : : "r"(cur) : "memory");
+  dmaFullBarrier();
+#else
+  (void)cqePtr;
+#endif
+}
+
+inline void cleanPrpUsed(uint8_t *const *prpVirt, const PrpResult &prp, uint64_t bytes) {
+  if (!prp.listPagesUsed) return;
+  if (prp.listPagesUsed == 1U) {
+    const uint64_t pages = (bytes + kNvmePageSize - 1U) / kNvmePageSize;
+    const uint64_t entries = pages > 1U ? pages - 1U : 0U;
+    size_t used = size_t(entries * sizeof(uint64_t));
+    if (used > kNvmePageSize) used = kNvmePageSize;
+    if (used) dcacheCleanRange(prpVirt[0], used);
+    return;
+  }
+  for (uint32_t i = 0; i < prp.listPagesUsed; ++i) dcacheCleanRange(prpVirt[i], kNvmePageSize);
+}
+
+inline uint64_t usToAbsTicks(uint32_t us) {
+  uint64_t ticks = 0;
+  nanoseconds_to_absolutetime(uint64_t(us) * 1000ULL, &ticks);
+  return ticks;
+}
+
 inline void xnuSha256(const void *data, size_t len, uint8_t out[32]) {
   SHA256_CTX ctx;
   SHA256_Init(&ctx);
@@ -165,6 +217,27 @@ struct QueueState {
   uint16_t nextCid = 1;
   uint32_t sqDoorbellOff = 0;
   uint32_t cqDoorbellOff = 0;
+};
+
+struct IoChannel {
+  IOLock *lock = nullptr;
+  QueueState q;
+  IOBufferMemoryDescriptor *prpDesc = nullptr;
+  uint8_t *prpVirt = nullptr;
+  uint64_t prpPhys = 0;
+  IOBufferMemoryDescriptor *smallDesc = nullptr;
+  uint8_t *smallVirt = nullptr;
+  uint64_t smallPhys = 0;
+  IOBufferMemoryDescriptor *postDesc = nullptr;
+  uint8_t *postVirt = nullptr;
+  uint64_t postPhys = 0;
+  bool ioExclusive = false;
+  bool pollerActive = false;
+  uint32_t ioFreeWaiters = 0;
+  uint32_t ioOverlapWaiters = 0;
+  int ioFreeWait = 0;
+  int ioOverlapWait = 0;
+  IoSlotTable table;
 };
 
 constexpr size_t kBounceBytes = 64ULL << 10; // 64 KiB bounce buffer for unaligned I/O
@@ -265,22 +338,18 @@ class TegraNvmeController : public IOService {
   IOBufferMemoryDescriptor *bounceDesc = nullptr;
   uint8_t *bounceVirt = nullptr;
   uint64_t bouncePhys = 0;
-  // Concurrent I/O + posted write-back buffers.
-  IOBufferMemoryDescriptor *smallDesc = nullptr;
-  uint8_t *smallVirt = nullptr;
-  uint64_t smallPhys = 0;
-  IOBufferMemoryDescriptor *postDesc = nullptr;
-  uint8_t *postVirt = nullptr;
-  uint64_t postPhys = 0;
+  // Multi-queue concurrent I/O + posted write-back channels.
+  IoChannel channels[kMaxIoQueues] = {};
+  uint32_t numIoQueues = 1U;
   bool concEnabled = false;
   bool postEnabled = false;
-  bool ioExclusive = false;
-  bool pollerActive = false;
-  uint32_t ioFreeWaiters = 0;
-  uint32_t ioOverlapWaiters = 0;
-  int ioFreeWait = 0;
-  int ioOverlapWait = 0;
-  IoSlotTable ioTable;
+  uint64_t spinBudgetTicks = 0;
+  bool anyPostFailed() const {
+    for (uint32_t i = 0; i < numIoQueues; ++i) {
+      if (channels[i].table.postFailed) return true;
+    }
+    return false;
+  }
 
   LbaFence unixnuFence;
   LbaFence storeFence;
@@ -325,27 +394,31 @@ class TegraNvmeController : public IOService {
   bool transferFenceBytesLocked(const LbaFence &fence, uint64_t relOffset, uint64_t bytes,
                                 bool isWrite, bool fua, void *buf, bool requireStoreFence);
   bool submitBatchReadLocked(const NativeUfsStoreRun *runs, uint32_t count);
-  uint16_t allocIoCidLocked();
-  void wakeAllIoWaitersLocked();
-  void wakeNextLeaderLocked();
-  void quiesceAndFailAllLocked();
-  uint32_t drainReadyCqesLocked();
-  bool waitProgressLocked(void *chan, uint32_t *waiterCounter, uint64_t deadline);
-  bool acquireExclusiveLocked();
-  void releaseExclusiveLocked();
-  bool reserveSlotLocked(bool isPosted, bool requireStoreOpen, uint64_t lba, uint32_t count,
+  uint16_t allocIoCidLocked(IoChannel &ch);
+  void wakeAllIoWaitersLocked(IoChannel &ch);
+  void wakeNextLeaderLocked(IoChannel &ch);
+  void quiesceAndFailAllLocked(IoChannel &ch);
+  uint32_t drainReadyCqesLocked(IoChannel &ch);
+  bool waitProgressLocked(IoChannel &ch, void *chan, uint32_t *waiterCounter,
+                          uint32_t spinSlotIdx, uint64_t deadline);
+  bool acquireExclusiveLocked(IoChannel &ch);
+  void releaseExclusiveLocked(IoChannel &ch);
+  bool acquireAllExclusive();
+  void releaseAllExclusive();
+  bool reserveSlotLocked(IoChannel &ch, bool isPosted, bool requireStoreOpen, uint64_t lba, uint32_t count,
                          uint64_t deadline, uint32_t *outSlot, uint8_t *outPostIdx);
-  void abortReservedSlotLocked(uint32_t slotIdx);
-  void submitReservedSlotLocked(uint32_t slotIdx, bool isWrite, bool fua, uint64_t absLba,
+  void abortReservedSlotLocked(IoChannel &ch, uint32_t slotIdx);
+  void submitReservedSlotLocked(IoChannel &ch, uint32_t slotIdx, bool isWrite, bool fua, uint64_t absLba,
                                 uint32_t lbaCount, uint64_t prp1, uint64_t prp2);
-  bool waitSlotDoneLocked(uint32_t slotIdx, uint64_t deadline, bool releaseOnExit, bool *outOk);
-  void releaseSlotLocked(uint32_t slotIdx);
-  bool ioConcurrentSmall(bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
+  bool waitSlotDoneLocked(IoChannel &ch, uint32_t slotIdx, uint64_t deadline, bool releaseOnExit, bool *outOk);
+  void releaseSlotLocked(IoChannel &ch, uint32_t slotIdx);
+  bool ioConcurrentSmall(IoChannel &ch, bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
                          uint64_t bytes, void *buf, bool requireStoreFence);
-  bool ioConcurrentZeroCopy(bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
+  bool ioConcurrentZeroCopy(IoChannel &ch, bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
                             uint64_t bytes, void *buf, bool requireStoreFence);
-  bool postWriteConcurrent(uint64_t absLba, uint32_t lbaCount, uint64_t bytes,
+  bool postWriteConcurrent(IoChannel &ch, uint64_t absLba, uint32_t lbaCount, uint64_t bytes,
                            const void *src, bool *handled);
+  void freeChannel(IoChannel &ch);
   bool verifySmmu();
   bool verifyPcieC4Ready();
   bool resolveNvmeBar0(IOService *provider, uint64_t *outBar0, const char **outSource);
@@ -621,6 +694,18 @@ bool TegraNvmeController::allocContig(size_t bytes, IOBufferMemoryDescriptor **o
   return true;
 }
 
+void TegraNvmeController::freeChannel(IoChannel &ch) {
+  freeQueue(ch.q);
+  OSSafeReleaseNULL(ch.postDesc);
+  OSSafeReleaseNULL(ch.smallDesc);
+  OSSafeReleaseNULL(ch.prpDesc);
+  if (ch.lock) {
+    IOLockFree(ch.lock);
+    ch.lock = nullptr;
+  }
+  ch = {};
+}
+
 void TegraNvmeController::freeQueue(QueueState &q) {
   OSSafeReleaseNULL(q.sqDesc);
   OSSafeReleaseNULL(q.cqDesc);
@@ -709,107 +794,128 @@ bool TegraNvmeController::submitAndPollLocked(QueueState &q, const Sqe &sqe, Cqe
   }
 }
 
-uint16_t TegraNvmeController::allocIoCidLocked() {
+uint16_t TegraNvmeController::allocIoCidLocked(IoChannel &ch) {
   for (uint32_t i = 0; i < 65536U; ++i) {
-    const uint16_t cid = ioQ.nextCid++;
-    if (!ioTable.cidInUse(cid)) return cid;
+    const uint16_t cid = ch.q.nextCid++;
+    if (!ch.table.cidInUse(cid)) return cid;
   }
-  return ioQ.nextCid++;
+  return ch.q.nextCid++;
 }
 
-void TegraNvmeController::wakeAllIoWaitersLocked() {
+void TegraNvmeController::wakeAllIoWaitersLocked(IoChannel &ch) {
   for (uint32_t i = 0; i < kIoQueueDepth; ++i) {
-    if (ioTable.slots[i].used && !ioTable.slots[i].isPosted) {
-      IOLockWakeup(ioLock, &ioTable.slots[i].done, false);
+    if (ch.table.slots[i].used && !ch.table.slots[i].isPosted) {
+      IOLockWakeup(ch.lock, &ch.table.slots[i].done, false);
     }
   }
-  IOLockWakeup(ioLock, &ioOverlapWait, false);
-  IOLockWakeup(ioLock, &ioFreeWait, false);
+  IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
+  IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
 }
 
-void TegraNvmeController::wakeNextLeaderLocked() {
-  if (pollerActive) return;
-  if (ioTable.submittedCount == 0U) {
-    if (ioExclusive && ioTable.inFlight == 0U) IOLockWakeup(ioLock, &ioOverlapWait, false);
-    else if (ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, true);
-    else if (ioOverlapWaiters) IOLockWakeup(ioLock, &ioOverlapWait, true);
+void TegraNvmeController::wakeNextLeaderLocked(IoChannel &ch) {
+  if (__atomic_load_n(&ch.pollerActive, __ATOMIC_RELAXED)) return;
+  if (ch.table.submittedCount == 0U) {
+    if (ch.ioExclusive && ch.table.inFlight == 0U) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
+    else if (ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, true);
+    else if (ch.ioOverlapWaiters) IOLockWakeup(ch.lock, &ch.ioOverlapWait, true);
     return;
   }
-  const uint32_t waitIdx = ioTable.firstWaitingSubmittedSlot();
+  const uint32_t waitIdx = ch.table.firstWaitingSubmittedSlot();
   if (waitIdx < kIoQueueDepth) {
-    IOLockWakeup(ioLock, &ioTable.slots[waitIdx].done, true);
+    IOLockWakeup(ch.lock, &ch.table.slots[waitIdx].done, true);
     return;
   }
-  if (ioOverlapWaiters) IOLockWakeup(ioLock, &ioOverlapWait, true);
-  else if (ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, true);
+  if (ch.ioOverlapWaiters) IOLockWakeup(ch.lock, &ch.ioOverlapWait, true);
+  else if (ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, true);
 }
 
-void TegraNvmeController::quiesceAndFailAllLocked() {
-  ioTable.abandonAll();
+void TegraNvmeController::quiesceAndFailAllLocked(IoChannel &ch) {
+  ch.table.abandonAll();
   quiesceLocked();
-  wakeAllIoWaitersLocked();
+  wakeAllIoWaitersLocked(ch);
 }
 
-uint32_t TegraNvmeController::drainReadyCqesLocked() {
+uint32_t TegraNvmeController::drainReadyCqesLocked(IoChannel &ch) {
   uint32_t reaped = 0;
   bool freedPosted = false;
   bool freedAny = false;
-  while (ioTable.submittedCount > 0U && regs) {
-    Cqe *cqe = reinterpret_cast<Cqe *>(ioQ.cqVirt) + ioQ.cqHead;
-    dcacheCleanInvalidateRange(cqe, sizeof(Cqe));
+  while (ch.table.submittedCount > 0U && regs) {
+    Cqe *cqe = reinterpret_cast<Cqe *>(ch.q.cqVirt) + ch.q.cqHead;
+    cqeInvalidateLine(cqe);
     const Cqe snap = *cqe;
-    if (snap.phase() != ioQ.cqPhase) break;
+    if (snap.phase() != ch.q.cqPhase) break;
     dmaCompletionBarrier();
-    ioQ.cqHead = uint16_t((ioQ.cqHead + 1U) % ioQ.depth);
-    if (ioQ.cqHead == 0U) ioQ.cqPhase ^= 1U;
+    ch.q.cqHead = uint16_t((ch.q.cqHead + 1U) % ch.q.depth);
+    if (ch.q.cqHead == 0U) ch.q.cqPhase ^= 1U;
     uint32_t slotIdx = kIoQueueDepth;
     bool wasPosted = false;
-    (void)ioTable.completeCid(snap.cid, snap.ok(), &slotIdx, &wasPosted);
+    (void)ch.table.completeCid(snap.cid, snap.ok(), &slotIdx, &wasPosted);
     if (wasPosted) {
       freedPosted = true;
       freedAny = true;
     } else if (slotIdx < kIoQueueDepth) {
-      IOLockWakeup(ioLock, &ioTable.slots[slotIdx].done, true);
+      IOLockWakeup(ch.lock, &ch.table.slots[slotIdx].done, true);
     }
     ++reaped;
   }
   if (reaped > 0U && regs) {
-    *reinterpret_cast<volatile uint32_t *>(regs + ioQ.cqDoorbellOff) = ioQ.cqHead;
+    *reinterpret_cast<volatile uint32_t *>(regs + ch.q.cqDoorbellOff) = ch.q.cqHead;
   }
-  if (freedPosted && ioOverlapWaiters) IOLockWakeup(ioLock, &ioOverlapWait, false);
-  if (freedAny && ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, false);
+  if (freedPosted && ch.ioOverlapWaiters) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
+  if (freedAny && ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
   return reaped;
 }
 
-bool TegraNvmeController::waitProgressLocked(void *chan, uint32_t *waiterCounter, uint64_t deadline) {
-  if (!pollerActive && ioTable.submittedCount > 0U) {
-    if (drainReadyCqesLocked() > 0U) return online;
+bool TegraNvmeController::waitProgressLocked(IoChannel &ch, void *chan, uint32_t *waiterCounter,
+                                             uint32_t spinSlotIdx, uint64_t deadline) {
+  const bool isPoller = __atomic_load_n(&ch.pollerActive, __ATOMIC_RELAXED);
+  if (!isPoller && ch.table.submittedCount > 0U) {
+    if (drainReadyCqesLocked(ch) > 0U) return online;
   }
-  if (mach_absolute_time() >= deadline) {
-    quiesceAndFailAllLocked();
+  const uint64_t now = mach_absolute_time();
+  if (now >= deadline) {
+    quiesceAndFailAllLocked(ch);
     return false;
   }
-  if (pollerActive || ioTable.submittedCount == 0U) {
+  if (isPoller || ch.table.submittedCount == 0U) {
+    // Fast follower spin: catch completions in <1us without paying IOLockSleepDeadline/scheduler handoff.
+    if (isPoller && spinSlotIdx < kIoQueueDepth && spinBudgetTicks > 0U) {
+      const uint64_t spinUntil = (deadline - now < spinBudgetTicks) ? deadline : (now + spinBudgetTicks);
+      IOLockUnlock(ch.lock);
+      for (;;) {
+        if (__atomic_load_n(&ch.table.slots[spinSlotIdx].done, __ATOMIC_ACQUIRE)) break;
+        if (!__atomic_load_n(&ch.pollerActive, __ATOMIC_ACQUIRE)) break;
+        if (!__atomic_load_n(&online, __ATOMIC_RELAXED)) break;
+        if (mach_absolute_time() >= spinUntil) break;
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+      }
+      IOLockLock(ch.lock);
+      if (__atomic_load_n(&ch.table.slots[spinSlotIdx].done, __ATOMIC_RELAXED)) return online;
+      if (!__atomic_load_n(&ch.pollerActive, __ATOMIC_RELAXED)) return online;
+    }
     if (waiterCounter) ++(*waiterCounter);
-    (void)IOLockSleepDeadline(ioLock, chan, deadline, THREAD_UNINT);
+    (void)IOLockSleepDeadline(ch.lock, chan, deadline, THREAD_UNINT);
     if (waiterCounter) --(*waiterCounter);
     return online;
   }
 
-  pollerActive = true;
-  const uint16_t head = ioQ.cqHead;
-  const uint8_t phase = ioQ.cqPhase;
-  Cqe *cqe = reinterpret_cast<Cqe *>(ioQ.cqVirt) + head;
-  IOLockUnlock(ioLock);
+  // Become the single CQ polling leader; unlock ch.lock so other cores submit concurrently.
+  __atomic_store_n(&ch.pollerActive, true, __ATOMIC_RELEASE);
+  const uint16_t head = ch.q.cqHead;
+  const uint8_t phase = ch.q.cqPhase;
+  Cqe *cqe = reinterpret_cast<Cqe *>(ch.q.cqVirt) + head;
+  const uint64_t spinUntil = (deadline - now < spinBudgetTicks) ? deadline : (now + spinBudgetTicks);
+  IOLockUnlock(ch.lock);
 
-  uint32_t spins = 0;
   for (;;) {
-    dcacheCleanInvalidateRange(cqe, sizeof(Cqe));
+    cqeInvalidateLine(cqe);
     if (cqe->phase() == phase) break;
     if (!__atomic_load_n(&online, __ATOMIC_RELAXED)) break;
-    if (mach_absolute_time() >= deadline) break;
-    if (spins < 200U) {
-      ++spins;
+    const uint64_t t = mach_absolute_time();
+    if (t >= deadline) break;
+    if (t < spinUntil) {
 #if defined(__aarch64__)
       __asm__ volatile("yield" ::: "memory");
 #endif
@@ -818,127 +924,157 @@ bool TegraNvmeController::waitProgressLocked(void *chan, uint32_t *waiterCounter
     }
   }
 
-  IOLockLock(ioLock);
-  const uint32_t reaped = drainReadyCqesLocked();
-  pollerActive = false;
-  wakeNextLeaderLocked();
+  IOLockLock(ch.lock);
+  const uint32_t reaped = drainReadyCqesLocked(ch);
+  __atomic_store_n(&ch.pollerActive, false, __ATOMIC_RELEASE);
+  wakeNextLeaderLocked(ch);
   if (!reaped && online && mach_absolute_time() >= deadline) {
-    quiesceAndFailAllLocked();
+    quiesceAndFailAllLocked(ch);
     return false;
   }
   return online;
 }
 
-bool TegraNvmeController::acquireExclusiveLocked() {
+bool TegraNvmeController::acquireExclusiveLocked(IoChannel &ch) {
   uint64_t deadline = 0;
   clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
-  while (ioExclusive && online) {
-    if (!waitProgressLocked(&ioFreeWait, &ioFreeWaiters, deadline)) return false;
+  while (ch.ioExclusive && online) {
+    if (!waitProgressLocked(ch, &ch.ioFreeWait, &ch.ioFreeWaiters, kIoQueueDepth, deadline)) return false;
   }
   if (!online) return false;
-  ioExclusive = true;
-  while (ioTable.inFlight > 0U && online) {
-    if (!waitProgressLocked(&ioOverlapWait, &ioOverlapWaiters, deadline)) {
-      ioExclusive = false;
-      IOLockWakeup(ioLock, &ioFreeWait, false);
+  ch.ioExclusive = true;
+  while (ch.table.inFlight > 0U && online) {
+    if (!waitProgressLocked(ch, &ch.ioOverlapWait, &ch.ioOverlapWaiters, kIoQueueDepth, deadline)) {
+      ch.ioExclusive = false;
+      IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
       return false;
     }
   }
   if (!online) {
-    ioExclusive = false;
-    IOLockWakeup(ioLock, &ioFreeWait, false);
+    ch.ioExclusive = false;
+    IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
     return false;
   }
   return true;
 }
 
-void TegraNvmeController::releaseExclusiveLocked() {
-  ioExclusive = false;
-  if (ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, false);
-  if (ioOverlapWaiters) IOLockWakeup(ioLock, &ioOverlapWait, false);
+void TegraNvmeController::releaseExclusiveLocked(IoChannel &ch) {
+  ch.ioExclusive = false;
+  if (ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
+  if (ch.ioOverlapWaiters) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
 }
 
-bool TegraNvmeController::reserveSlotLocked(bool isPosted, bool requireStoreOpen, uint64_t lba,
-                                            uint32_t count, uint64_t deadline,
+bool TegraNvmeController::acquireAllExclusive() {
+  for (uint32_t i = 0; i < numIoQueues; ++i) {
+    IOLockLock(channels[i].lock);
+    if (!acquireExclusiveLocked(channels[i])) {
+      IOLockUnlock(channels[i].lock);
+      for (uint32_t j = i; j > 0U; --j) {
+        releaseExclusiveLocked(channels[j - 1U]);
+        IOLockUnlock(channels[j - 1U].lock);
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+void TegraNvmeController::releaseAllExclusive() {
+  for (uint32_t j = numIoQueues; j > 0U; --j) {
+    releaseExclusiveLocked(channels[j - 1U]);
+    IOLockUnlock(channels[j - 1U].lock);
+  }
+}
+
+bool TegraNvmeController::reserveSlotLocked(IoChannel &ch, bool isPosted, bool requireStoreOpen,
+                                            uint64_t lba, uint32_t count, uint64_t deadline,
                                             uint32_t *outSlot, uint8_t *outPostIdx) {
   *outSlot = kIoQueueDepth;
   if (outPostIdx) *outPostIdx = 0xffU;
   for (;;) {
-    if (!pollerActive && ioTable.submittedCount > 0U) (void)drainReadyCqesLocked();
+    if (!__atomic_load_n(&ch.pollerActive, __ATOMIC_RELAXED) && ch.table.submittedCount > 0U) {
+      (void)drainReadyCqesLocked(ch);
+    }
     if (!online || (requireStoreOpen && !storeOpen)) return false;
-    if (isPosted && ioTable.postFailed) return false;
-    if (ioExclusive || ioTable.inFlight >= kIoQueueDepth) {
-      if (!waitProgressLocked(&ioFreeWait, &ioFreeWaiters, deadline)) return false;
+    if (isPosted && ch.table.postFailed) return false;
+    if (ch.ioExclusive || ch.table.inFlight >= kIoQueueDepth) {
+      if (!waitProgressLocked(ch, &ch.ioFreeWait, &ch.ioFreeWaiters, kIoQueueDepth, deadline)) return false;
       continue;
     }
-    if (isPosted && ioTable.allPostBufsUsed()) {
+    if (isPosted && ch.table.allPostBufsUsed()) {
       __atomic_fetch_add(&tegra_nvme_posted_stalls, 1, __ATOMIC_RELAXED);
-      if (!waitProgressLocked(&ioFreeWait, &ioFreeWaiters, deadline)) return false;
+      if (!waitProgressLocked(ch, &ch.ioFreeWait, &ch.ioFreeWaiters, kIoQueueDepth, deadline)) return false;
       continue;
     }
-    if (ioTable.overlapsPosted(lba, count)) {
+    if (ch.table.overlapsPosted(lba, count)) {
       __atomic_fetch_add(&tegra_nvme_posted_overlap_waits, 1, __ATOMIC_RELAXED);
-      if (!waitProgressLocked(&ioOverlapWait, &ioOverlapWaiters, deadline)) return false;
+      if (!waitProgressLocked(ch, &ch.ioOverlapWait, &ch.ioOverlapWaiters, kIoQueueDepth, deadline)) return false;
       continue;
     }
-    const uint8_t pb = isPosted ? ioTable.allocPostBuf() : 0xffU;
-    const uint32_t idx = ioTable.allocSlot(isPosted, lba, count, pb);
+    const uint8_t pb = isPosted ? ch.table.allocPostBuf() : 0xffU;
+    const uint32_t idx = ch.table.allocSlot(isPosted, lba, count, pb);
     if (idx >= kIoQueueDepth) continue;
+    uint32_t totalQd = 0;
+    for (uint32_t q = 0; q < numIoQueues; ++q) {
+      totalQd += __atomic_load_n(&channels[q].table.inFlight, __ATOMIC_RELAXED);
+    }
     const uint64_t prev = __atomic_load_n(&tegra_nvme_max_qd, __ATOMIC_RELAXED);
-    if (ioTable.inFlight > prev) __atomic_store_n(&tegra_nvme_max_qd, ioTable.inFlight, __ATOMIC_RELAXED);
+    if (totalQd > prev) __atomic_store_n(&tegra_nvme_max_qd, totalQd, __ATOMIC_RELAXED);
     *outSlot = idx;
     if (outPostIdx) *outPostIdx = pb;
     return true;
   }
 }
 
-void TegraNvmeController::abortReservedSlotLocked(uint32_t slotIdx) {
-  ioTable.releaseSlot(slotIdx);
-  if (ioExclusive && ioTable.inFlight == 0U) IOLockWakeup(ioLock, &ioOverlapWait, false);
-  if (ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, false);
-  if (ioOverlapWaiters) IOLockWakeup(ioLock, &ioOverlapWait, false);
+void TegraNvmeController::abortReservedSlotLocked(IoChannel &ch, uint32_t slotIdx) {
+  ch.table.releaseSlot(slotIdx);
+  if (ch.ioExclusive && ch.table.inFlight == 0U) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
+  if (ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
+  if (ch.ioOverlapWaiters) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
 }
 
-void TegraNvmeController::submitReservedSlotLocked(uint32_t slotIdx, bool isWrite, bool fua,
+void TegraNvmeController::submitReservedSlotLocked(IoChannel &ch, uint32_t slotIdx, bool isWrite, bool fua,
                                                    uint64_t absLba, uint32_t lbaCount,
                                                    uint64_t prp1, uint64_t prp2) {
-  const uint16_t cid = allocIoCidLocked();
+  const uint16_t cid = allocIoCidLocked(ch);
   Sqe sqe = {};
   if (!encodeReadWriteSqe(cid, nsid, isWrite, fua, absLba, lbaCount, prp1, prp2, &sqe)) {
-    if (ioTable.slots[slotIdx].isPosted) ioTable.postFailed = true;
-    abortReservedSlotLocked(slotIdx);
+    if (ch.table.slots[slotIdx].isPosted) ch.table.postFailed = true;
+    abortReservedSlotLocked(ch, slotIdx);
     return;
   }
-  Sqe *sqSlot = reinterpret_cast<Sqe *>(ioQ.sqVirt) + ioQ.sqTail;
+  Sqe *sqSlot = reinterpret_cast<Sqe *>(ch.q.sqVirt) + ch.q.sqTail;
   *sqSlot = sqe;
   dcacheCleanRange(sqSlot, sizeof(Sqe));
-  ioQ.sqTail = uint16_t((ioQ.sqTail + 1U) % ioQ.depth);
-  *reinterpret_cast<volatile uint32_t *>(regs + ioQ.sqDoorbellOff) = ioQ.sqTail;
-  ioTable.markSubmitted(slotIdx, cid);
-  if (!pollerActive && (ioOverlapWaiters || ioFreeWaiters)) {
-    wakeNextLeaderLocked();
+  ch.q.sqTail = uint16_t((ch.q.sqTail + 1U) % ch.q.depth);
+  *reinterpret_cast<volatile uint32_t *>(regs + ch.q.sqDoorbellOff) = ch.q.sqTail;
+  ch.table.markSubmitted(slotIdx, cid);
+  if (!__atomic_load_n(&ch.pollerActive, __ATOMIC_RELAXED) && (ch.ioOverlapWaiters || ch.ioFreeWaiters)) {
+    wakeNextLeaderLocked(ch);
   }
 }
 
-bool TegraNvmeController::waitSlotDoneLocked(uint32_t slotIdx, uint64_t deadline,
+bool TegraNvmeController::waitSlotDoneLocked(IoChannel &ch, uint32_t slotIdx, uint64_t deadline,
                                              bool releaseOnExit, bool *outOk) {
-  while (!ioTable.slots[slotIdx].done && online) {
-    if (!waitProgressLocked(&ioTable.slots[slotIdx].done, nullptr, deadline)) break;
+  while (!__atomic_load_n(&ch.table.slots[slotIdx].done, __ATOMIC_ACQUIRE) && online) {
+    if (!waitProgressLocked(ch, &ch.table.slots[slotIdx].done, nullptr, slotIdx, deadline)) break;
   }
-  const bool ok = ioTable.slots[slotIdx].done && ioTable.slots[slotIdx].ok;
+  const bool ok = ch.table.slots[slotIdx].done && ch.table.slots[slotIdx].ok;
   if (outOk) *outOk = ok;
-  if (releaseOnExit) releaseSlotLocked(slotIdx);
+  if (releaseOnExit) releaseSlotLocked(ch, slotIdx);
   return ok;
 }
 
-void TegraNvmeController::releaseSlotLocked(uint32_t slotIdx) {
-  ioTable.releaseSlot(slotIdx);
-  if (ioExclusive && ioTable.inFlight == 0U) IOLockWakeup(ioLock, &ioOverlapWait, false);
-  if (ioFreeWaiters) IOLockWakeup(ioLock, &ioFreeWait, false);
+void TegraNvmeController::releaseSlotLocked(IoChannel &ch, uint32_t slotIdx) {
+  ch.table.releaseSlot(slotIdx);
+  if (ch.ioExclusive && ch.table.inFlight == 0U) IOLockWakeup(ch.lock, &ch.ioOverlapWait, false);
+  if (ch.ioFreeWaiters) IOLockWakeup(ch.lock, &ch.ioFreeWait, false);
 }
 
-bool TegraNvmeController::ioConcurrentSmall(bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
-                                            uint64_t bytes, void *buf, bool requireStoreFence) {
+// Fast 4K..16K path: only 2 lock acquisitions total (submit, then wait+copy+release).
+bool TegraNvmeController::ioConcurrentSmall(IoChannel &ch, bool isWrite, bool fua, uint64_t absLba,
+                                            uint32_t lbaCount, uint64_t bytes, void *buf,
+                                            bool requireStoreFence) {
   if (unixnuFence.checkAbsolute(absLba, lbaCount, isWrite) != Status::Ok ||
       (isWrite && (!requireStoreFence || storeFence.checkAbsolute(absLba, lbaCount, true) != Status::Ok))) {
     __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
@@ -947,13 +1083,14 @@ bool TegraNvmeController::ioConcurrentSmall(bool isWrite, bool fua, uint64_t abs
   uint64_t deadline = 0;
   clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
   uint32_t slotIdx = kIoQueueDepth;
-  IOLockLock(ioLock);
-  const bool reserved = reserveSlotLocked(false, true, absLba, lbaCount, deadline, &slotIdx, nullptr);
-  IOLockUnlock(ioLock);
-  if (!reserved) return false;
 
-  uint8_t *slotVirt = smallVirt + size_t(slotIdx) * kSmallDmaBytes;
-  const uint64_t slotPhys = smallPhys + uint64_t(slotIdx) * kSmallDmaBytes;
+  IOLockLock(ch.lock);
+  if (!reserveSlotLocked(ch, false, true, absLba, lbaCount, deadline, &slotIdx, nullptr)) {
+    IOLockUnlock(ch.lock);
+    return false;
+  }
+  uint8_t *slotVirt = ch.smallVirt + size_t(slotIdx) * kSmallDmaBytes;
+  const uint64_t slotPhys = ch.smallPhys + uint64_t(slotIdx) * kSmallDmaBytes;
   if (isWrite) {
     memcpy(slotVirt, buf, size_t(bytes));
     dcacheCleanRange(slotVirt, size_t(bytes));
@@ -964,41 +1101,31 @@ bool TegraNvmeController::ioConcurrentSmall(bool isWrite, bool fua, uint64_t abs
   uint64_t prpPhys[kMaxPrpListPages];
   const size_t baseOff = size_t(slotIdx) * kMaxPrpListPages * kNvmePageSize;
   for (uint32_t i = 0; i < kMaxPrpListPages; ++i) {
-    prpVirt[i] = prpPoolVirt + baseOff + size_t(i) * kNvmePageSize;
-    prpPhys[i] = prpPoolPhys + baseOff + size_t(i) * kNvmePageSize;
+    prpVirt[i] = ch.prpVirt + baseOff + size_t(i) * kNvmePageSize;
+    prpPhys[i] = ch.prpPhys + baseOff + size_t(i) * kNvmePageSize;
   }
   const PhysSegment seg = {slotPhys, bytes};
   PrpResult prp = {};
   if (buildPrpList(&seg, 1, bytes, maxTransferBytes, prpVirt, prpPhys, kMaxPrpListPages, &prp) != Status::Ok) {
-    IOLockLock(ioLock);
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+    abortReservedSlotLocked(ch, slotIdx);
+    IOLockUnlock(ch.lock);
     return false;
   }
-  for (uint32_t i = 0; i < prp.listPagesUsed; ++i) dcacheCleanRange(prpVirt[i], kNvmePageSize);
-
-  IOLockLock(ioLock);
-  if (!online || !storeOpen) {
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
-    return false;
-  }
-  submitReservedSlotLocked(slotIdx, isWrite, fua, absLba, lbaCount, prp.prp1, prp.prp2);
+  cleanPrpUsed(prpVirt, prp, bytes);
+  submitReservedSlotLocked(ch, slotIdx, isWrite, fua, absLba, lbaCount, prp.prp1, prp.prp2);
   bool ok = false;
-  if (ioTable.slots[slotIdx].used) {
-    ok = waitSlotDoneLocked(slotIdx, deadline, /*releaseOnExit=*/isWrite, &ok);
+  if (ch.table.slots[slotIdx].used) {
+    ok = waitSlotDoneLocked(ch, slotIdx, deadline, /*releaseOnExit=*/isWrite, &ok);
   }
-  IOLockUnlock(ioLock);
-
   if (!isWrite) {
     if (ok) {
-      dcacheCleanInvalidateRange(slotVirt, size_t(bytes));
+      dcacheInvalidateRange(slotVirt, size_t(bytes));
       memcpy(buf, slotVirt, size_t(bytes));
     }
-    IOLockLock(ioLock);
-    releaseSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+    releaseSlotLocked(ch, slotIdx);
   }
+  IOLockUnlock(ch.lock);
+
   if (ok) {
     __atomic_fetch_add(&tegra_nvme_small_fast, 1, __ATOMIC_RELAXED);
     if (isWrite) {
@@ -1012,8 +1139,9 @@ bool TegraNvmeController::ioConcurrentSmall(bool isWrite, bool fua, uint64_t abs
   return ok;
 }
 
-bool TegraNvmeController::ioConcurrentZeroCopy(bool isWrite, bool fua, uint64_t absLba, uint32_t lbaCount,
-                                               uint64_t bytes, void *buf, bool requireStoreFence) {
+bool TegraNvmeController::ioConcurrentZeroCopy(IoChannel &ch, bool isWrite, bool fua, uint64_t absLba,
+                                               uint32_t lbaCount, uint64_t bytes, void *buf,
+                                               bool requireStoreFence) {
   if (unixnuFence.checkAbsolute(absLba, lbaCount, isWrite) != Status::Ok ||
       (isWrite && (!requireStoreFence || storeFence.checkAbsolute(absLba, lbaCount, true) != Status::Ok))) {
     __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
@@ -1047,9 +1175,9 @@ bool TegraNvmeController::ioConcurrentZeroCopy(bool isWrite, bool fua, uint64_t 
   uint64_t deadline = 0;
   clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
   uint32_t slotIdx = kIoQueueDepth;
-  IOLockLock(ioLock);
-  const bool reserved = reserveSlotLocked(false, true, absLba, lbaCount, deadline, &slotIdx, nullptr);
-  IOLockUnlock(ioLock);
+  IOLockLock(ch.lock);
+  const bool reserved = reserveSlotLocked(ch, false, true, absLba, lbaCount, deadline, &slotIdx, nullptr);
+  IOLockUnlock(ch.lock);
   if (!reserved) {
     (void)desc->complete(dir);
     desc->release();
@@ -1060,38 +1188,38 @@ bool TegraNvmeController::ioConcurrentZeroCopy(bool isWrite, bool fua, uint64_t 
   uint64_t prpPhys[kMaxPrpListPages];
   const size_t baseOff = size_t(slotIdx) * kMaxPrpListPages * kNvmePageSize;
   for (uint32_t i = 0; i < kMaxPrpListPages; ++i) {
-    prpVirt[i] = prpPoolVirt + baseOff + size_t(i) * kNvmePageSize;
-    prpPhys[i] = prpPoolPhys + baseOff + size_t(i) * kNvmePageSize;
+    prpVirt[i] = ch.prpVirt + baseOff + size_t(i) * kNvmePageSize;
+    prpPhys[i] = ch.prpPhys + baseOff + size_t(i) * kNvmePageSize;
   }
   PrpResult prp = {};
   if (buildPrpList(segs, segCount, bytes, maxTransferBytes, prpVirt, prpPhys, kMaxPrpListPages, &prp) != Status::Ok) {
-    IOLockLock(ioLock);
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+    IOLockLock(ch.lock);
+    abortReservedSlotLocked(ch, slotIdx);
+    IOLockUnlock(ch.lock);
     (void)desc->complete(dir);
     desc->release();
     return false;
   }
-  for (uint32_t i = 0; i < prp.listPagesUsed; ++i) dcacheCleanRange(prpVirt[i], kNvmePageSize);
+  cleanPrpUsed(prpVirt, prp, bytes);
   if (isWrite) dcacheCleanRange(buf, size_t(bytes));
   else dcacheCleanInvalidateRange(buf, size_t(bytes));
 
-  IOLockLock(ioLock);
+  IOLockLock(ch.lock);
   if (!online || !storeOpen) {
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+    abortReservedSlotLocked(ch, slotIdx);
+    IOLockUnlock(ch.lock);
     (void)desc->complete(dir);
     desc->release();
     return false;
   }
-  submitReservedSlotLocked(slotIdx, isWrite, fua, absLba, lbaCount, prp.prp1, prp.prp2);
+  submitReservedSlotLocked(ch, slotIdx, isWrite, fua, absLba, lbaCount, prp.prp1, prp.prp2);
   bool ok = false;
-  if (ioTable.slots[slotIdx].used) {
-    ok = waitSlotDoneLocked(slotIdx, deadline, /*releaseOnExit=*/true, &ok);
+  if (ch.table.slots[slotIdx].used) {
+    ok = waitSlotDoneLocked(ch, slotIdx, deadline, /*releaseOnExit=*/true, &ok);
   }
-  IOLockUnlock(ioLock);
+  IOLockUnlock(ch.lock);
 
-  if (!isWrite) dcacheCleanInvalidateRange(buf, size_t(bytes));
+  if (!isWrite) dcacheInvalidateRange(buf, size_t(bytes));
   (void)desc->complete(dir);
   desc->release();
   if (ok) {
@@ -1106,10 +1234,10 @@ bool TegraNvmeController::ioConcurrentZeroCopy(bool isWrite, bool fua, uint64_t 
   return ok;
 }
 
-bool TegraNvmeController::postWriteConcurrent(uint64_t absLba, uint32_t lbaCount, uint64_t bytes,
-                                              const void *src, bool *handled) {
+bool TegraNvmeController::postWriteConcurrent(IoChannel &ch, uint64_t absLba, uint32_t lbaCount,
+                                              uint64_t bytes, const void *src, bool *handled) {
   *handled = false;
-  if (!postEnabled || !postVirt || bytes > kPostSlotBytes) return false;
+  if (!postEnabled || !ch.postVirt || bytes > kPostSlotBytes) return false;
   *handled = true;
   if (unixnuFence.checkAbsolute(absLba, lbaCount, true) != Status::Ok ||
       storeFence.checkAbsolute(absLba, lbaCount, true) != Status::Ok) {
@@ -1120,13 +1248,17 @@ bool TegraNvmeController::postWriteConcurrent(uint64_t absLba, uint32_t lbaCount
   clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
   uint32_t slotIdx = kIoQueueDepth;
   uint8_t postIdx = 0xffU;
-  IOLockLock(ioLock);
-  const bool reserved = reserveSlotLocked(true, true, absLba, lbaCount, deadline, &slotIdx, &postIdx);
-  IOLockUnlock(ioLock);
-  if (!reserved || postIdx >= kPostSlots) return false;
 
-  uint8_t *slotVirt = postVirt + size_t(postIdx) * kPostSlotBytes;
-  const uint64_t slotPhys = postPhys + uint64_t(postIdx) * kPostSlotBytes;
+  IOLockLock(ch.lock);
+  const bool reserved = reserveSlotLocked(ch, true, true, absLba, lbaCount, deadline, &slotIdx, &postIdx);
+  if (!reserved || postIdx >= kPostSlots) {
+    IOLockUnlock(ch.lock);
+    return false;
+  }
+  uint8_t *slotVirt = ch.postVirt + size_t(postIdx) * kPostSlotBytes;
+  const uint64_t slotPhys = ch.postPhys + uint64_t(postIdx) * kPostSlotBytes;
+  // Copy <=16K inline (0.2-0.8us) to skip an extra lock round-trip; larger writes copy unlocked.
+  if (bytes > kSmallDmaBytes) IOLockUnlock(ch.lock);
   memcpy(slotVirt, src, size_t(bytes));
   dcacheCleanRange(slotVirt, size_t(bytes));
 
@@ -1134,38 +1266,38 @@ bool TegraNvmeController::postWriteConcurrent(uint64_t absLba, uint32_t lbaCount
   uint64_t prpPhys[kMaxPrpListPages];
   const size_t baseOff = size_t(slotIdx) * kMaxPrpListPages * kNvmePageSize;
   for (uint32_t i = 0; i < kMaxPrpListPages; ++i) {
-    prpVirt[i] = prpPoolVirt + baseOff + size_t(i) * kNvmePageSize;
-    prpPhys[i] = prpPoolPhys + baseOff + size_t(i) * kNvmePageSize;
+    prpVirt[i] = ch.prpVirt + baseOff + size_t(i) * kNvmePageSize;
+    prpPhys[i] = ch.prpPhys + baseOff + size_t(i) * kNvmePageSize;
   }
   const PhysSegment seg = {slotPhys, bytes};
   PrpResult prp = {};
   if (buildPrpList(&seg, 1, bytes, maxTransferBytes, prpVirt, prpPhys, kMaxPrpListPages, &prp) != Status::Ok) {
-    IOLockLock(ioLock);
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+    if (bytes > kSmallDmaBytes) IOLockLock(ch.lock);
+    abortReservedSlotLocked(ch, slotIdx);
+    IOLockUnlock(ch.lock);
     return false;
   }
-  for (uint32_t i = 0; i < prp.listPagesUsed; ++i) dcacheCleanRange(prpVirt[i], kNvmePageSize);
+  cleanPrpUsed(prpVirt, prp, bytes);
 
-  IOLockLock(ioLock);
-  if (!online || !storeOpen || ioTable.postFailed) {
-    abortReservedSlotLocked(slotIdx);
-    IOLockUnlock(ioLock);
+  if (bytes > kSmallDmaBytes) IOLockLock(ch.lock);
+  if (!online || !storeOpen || ch.table.postFailed) {
+    abortReservedSlotLocked(ch, slotIdx);
+    IOLockUnlock(ch.lock);
     return false;
   }
-  submitReservedSlotLocked(slotIdx, true, false, absLba, lbaCount, prp.prp1, prp.prp2);
-  const bool ok = ioTable.slots[slotIdx].used && ioTable.slots[slotIdx].submitted;
-  IOLockUnlock(ioLock);
+  submitReservedSlotLocked(ch, slotIdx, true, false, absLba, lbaCount, prp.prp1, prp.prp2);
+  const bool ok = ch.table.slots[slotIdx].used && ch.table.slots[slotIdx].submitted;
+  IOLockUnlock(ch.lock);
   if (!ok) return false;
 
   __atomic_fetch_add(&tegra_nvme_writes, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&tegra_nvme_posted_bytes, bytes, __ATOMIC_RELAXED);
   const uint64_t n = __atomic_add_fetch(&tegra_nvme_posted_writes, 1, __ATOMIC_RELAXED);
   if ((n & 0x3fffULL) == 0ULL) {
-    NVME_LOG("io stats post=%llu(%lluMiB) stalls=%llu ov_waits=%llu cread=%llu cwrite=%llu small=%llu max_qd=%llu fail=%u\n",
-             n, tegra_nvme_posted_bytes >> 20, tegra_nvme_posted_stalls, tegra_nvme_posted_overlap_waits,
-             tegra_nvme_conc_reads, tegra_nvme_conc_writes, tegra_nvme_small_fast,
-             tegra_nvme_max_qd, ioTable.postFailed ? 1U : 0U);
+    NVME_LOG("io stats q=%u post=%llu(%lluMiB) stalls=%llu ov_waits=%llu cread=%llu cwrite=%llu small=%llu max_qd=%llu fail=%u\n",
+             numIoQueues, n, tegra_nvme_posted_bytes >> 20, tegra_nvme_posted_stalls,
+             tegra_nvme_posted_overlap_waits, tegra_nvme_conc_reads, tegra_nvme_conc_writes,
+             tegra_nvme_small_fast, tegra_nvme_max_qd, anyPostFailed() ? 1U : 0U);
   }
   return true;
 }
@@ -1423,9 +1555,7 @@ bool TegraNvmeController::submitBatchReadLocked(const NativeUfsStoreRun *runs, u
         desc->release();
         break;
       }
-      for (uint32_t p = 0; p < prp.listPagesUsed; ++p) {
-        dcacheCleanRange(prpVirt[p], kNvmePageSize);
-      }
+      cleanPrpUsed(prpVirt, prp, bytes);
       dcacheCleanInvalidateRange(r.dst, bytes);
 
       const uint16_t cid = ioQ.nextCid++;
@@ -1449,13 +1579,13 @@ bool TegraNvmeController::submitBatchReadLocked(const NativeUfsStoreRun *runs, u
       uint64_t deadline = 0;
       clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
       uint32_t reaped = 0;
-      uint32_t spins = 0;
+      const uint64_t spinUntil = mach_absolute_time() + spinBudgetTicks;
       bool timedOut = false;
       while (reaped < posted) {
         uint32_t burst = 0;
         while (reaped < posted) {
           Cqe *cqe = reinterpret_cast<Cqe *>(ioQ.cqVirt) + ioQ.cqHead;
-          dcacheCleanInvalidateRange(cqe, sizeof(Cqe));
+          cqeInvalidateLine(cqe);
           const Cqe snap = *cqe;
           if (snap.phase() != ioQ.cqPhase) break;
           dmaCompletionBarrier();
@@ -1473,15 +1603,13 @@ bool TegraNvmeController::submitBatchReadLocked(const NativeUfsStoreRun *runs, u
         }
         if (burst > 0U) {
           *reinterpret_cast<volatile uint32_t *>(regs + ioQ.cqDoorbellOff) = ioQ.cqHead;
-          spins = 0;
           continue;
         }
         if (mach_absolute_time() >= deadline) {
           timedOut = true;
           break;
         }
-        if (spins < 200U) {
-          ++spins;
+        if (mach_absolute_time() < spinUntil) {
 #if defined(__aarch64__)
           __asm__ volatile("yield" ::: "memory");
 #endif
@@ -1495,7 +1623,7 @@ bool TegraNvmeController::submitBatchReadLocked(const NativeUfsStoreRun *runs, u
       }
       bool batchOk = !timedOut;
       for (uint32_t i = 0; i < posted; ++i) {
-        dcacheCleanInvalidateRange(runs[inflight[i].runIdx].dst, inflight[i].bytes);
+        dcacheInvalidateRange(runs[inflight[i].runIdx].dst, inflight[i].bytes);
         (void)inflight[i].desc->complete(kIODirectionIn);
         inflight[i].desc->release();
         if (!inflight[i].done || !inflight[i].ok) batchOk = false;
@@ -1720,19 +1848,13 @@ bool TegraNvmeController::initController() {
 
   uint32_t concArg = 1;
   uint32_t postArg = 1;
+  uint32_t reqQArg = kMaxIoQueues;
   PE_parse_boot_argn("tegra-nvme-conc", &concArg, sizeof(concArg));
   PE_parse_boot_argn("tegra-nvme-post", &postArg, sizeof(postArg));
-  if (concArg != 0U) {
-    if (!smallDesc) (void)allocContig(size_t(kIoQueueDepth) * kSmallDmaBytes, &smallDesc, &smallVirt, &smallPhys);
-    concEnabled = (smallDesc != nullptr);
-  }
-  if (concEnabled && postArg != 0U) {
-    if (!postDesc) (void)allocContig(size_t(kPostSlots) * kPostSlotBytes, &postDesc, &postVirt, &postPhys);
-    postEnabled = (postDesc != nullptr);
-  }
-  NVME_LOG("modes conc=%u post=%u small=%uKiB postBuf=%ux%uKiB qd=%u\n",
-           concEnabled ? 1U : 0U, postEnabled ? 1U : 0U, kSmallDmaBytes >> 10,
-           kPostSlots, kPostSlotBytes >> 10, kIoQueueDepth);
+  PE_parse_boot_argn("tegra-nvme-queues", &reqQArg, sizeof(reqQArg));
+  if (reqQArg < 1U) reqQArg = 1U;
+  if (reqQArg > kMaxIoQueues) reqQArg = kMaxIoQueues;
+  spinBudgetTicks = usToAbsTicks(150U);
 
   const uint32_t maxQ = capMqes(cap);
   const uint16_t aDepth = static_cast<uint16_t>(maxQ < kAdminQueueDepth ? maxQ : kAdminQueueDepth);
@@ -1792,7 +1914,23 @@ bool TegraNvmeController::initController() {
   tegra_nvme_lba_bytes = lbaBytes;
   NVME_LOG("Identify Namespace %u NSZE=%llu lbaBytes=%u\n", nsid, totalDiskLbas, lbaBytes);
 
-  // Create polling I/O CQ and SQ (qid=1).
+  // Request multiple I/O queue pairs (NVMe 1.4 Set Features FID=0x07) before creating I/O queues.
+  uint32_t grantedQueues = 1U;
+  if (concArg != 0U && reqQArg > 1U) {
+    Sqe featSqe = {};
+    Cqe featCqe = {};
+    if (encodeSetFeaturesNumQueuesSqe(adminQ.nextCid++, uint16_t(reqQArg), uint16_t(reqQArg), &featSqe) &&
+        submitAndPollLocked(adminQ, featSqe, &featCqe)) {
+      uint16_t allocSqs = 0, allocCqs = 0;
+      decodeNumQueuesResult(featCqe.result, &allocSqs, &allocCqs);
+      const uint32_t avail = allocSqs < allocCqs ? allocSqs : allocCqs;
+      if (avail >= 1U) grantedQueues = avail < reqQArg ? avail : reqQArg;
+      NVME_LOG("SetFeatures NumQueues req=%u allocSQ=%u allocCQ=%u -> %u\n",
+               reqQArg, allocSqs, allocCqs, grantedQueues);
+    }
+  }
+
+  // Create polling I/O CQ and SQ (qid=1) for channel 0.
   if (!encodeCreateIoCqSqe(adminQ.nextCid++, 1, ioQ.depth, ioQ.cqPhys, &sqe) ||
       !submitAndPollLocked(adminQ, sqe, &cqe)) {
     quiesceLocked();
@@ -1803,6 +1941,57 @@ bool TegraNvmeController::initController() {
     quiesceLocked();
     return false;
   }
+
+  // Set up channel 0 aliases & optional secondary channels 1..grantedQueues-1.
+  channels[0].lock = ioLock;
+  channels[0].q = ioQ;
+  channels[0].prpDesc = prpPoolDesc;
+  channels[0].prpVirt = prpPoolVirt;
+  channels[0].prpPhys = prpPoolPhys;
+  channels[0].table = {};
+  if (concArg != 0U) {
+    (void)allocContig(size_t(kIoQueueDepth) * kSmallDmaBytes,
+                      &channels[0].smallDesc, &channels[0].smallVirt, &channels[0].smallPhys);
+    concEnabled = (channels[0].smallDesc != nullptr);
+  }
+  if (concEnabled && postArg != 0U) {
+    (void)allocContig(size_t(kPostSlots) * kPostSlotBytes,
+                      &channels[0].postDesc, &channels[0].postVirt, &channels[0].postPhys);
+    postEnabled = (channels[0].postDesc != nullptr);
+  }
+  numIoQueues = 1U;
+
+  if (concEnabled && grantedQueues > 1U) {
+    for (uint32_t qi = 1U; qi < grantedQueues; ++qi) {
+      IoChannel &ch = channels[qi];
+      ch = {};
+      ch.lock = IOLockAlloc();
+      if (!ch.lock || !setupQueue(ch.q, uint16_t(qi + 1U), iDepth)) {
+        freeChannel(ch);
+        break;
+      }
+      if (!allocContig(size_t(kIoQueueDepth) * kMaxPrpListPages * kNvmePageSize,
+                       &ch.prpDesc, &ch.prpVirt, &ch.prpPhys) ||
+          !allocContig(size_t(kIoQueueDepth) * kSmallDmaBytes,
+                       &ch.smallDesc, &ch.smallVirt, &ch.smallPhys) ||
+          (postEnabled && !allocContig(size_t(kPostSlots) * kPostSlotBytes,
+                                       &ch.postDesc, &ch.postVirt, &ch.postPhys))) {
+        freeChannel(ch);
+        break;
+      }
+      if (!encodeCreateIoCqSqe(adminQ.nextCid++, uint16_t(qi + 1U), ch.q.depth, ch.q.cqPhys, &sqe) ||
+          !submitAndPollLocked(adminQ, sqe, &cqe) ||
+          !encodeCreateIoSqSqe(adminQ.nextCid++, uint16_t(qi + 1U), uint16_t(qi + 1U), ch.q.depth, ch.q.sqPhys, &sqe) ||
+          !submitAndPollLocked(adminQ, sqe, &cqe)) {
+        freeChannel(ch);
+        break;
+      }
+      ++numIoQueues;
+    }
+  }
+  NVME_LOG("modes conc=%u post=%u queues=%u(req=%u) small=%uKiB postBuf=%ux%ux%uKiB qd=%u\n",
+           concEnabled ? 1U : 0U, postEnabled ? 1U : 0U, numIoQueues, reqQArg,
+           kSmallDmaBytes >> 10, numIoQueues, kPostSlots, kPostSlotBytes >> 10, kIoQueueDepth);
   return true;
 }
 
@@ -2150,13 +2339,15 @@ bool TegraNvmeController::start(IOService *provider) {
 
 void TegraNvmeController::stop(IOService *provider) {
   if (ioLock) {
-    IOLockLock(ioLock);
-    if (regs && online) (void)acquireExclusiveLocked();
+    const bool lockedAll = (regs && online) ? acquireAllExclusive() : false;
+    if (!lockedAll) IOLockLock(ioLock);
     online = false;
     storeOpen = false;
     tegra_nvme_ready = 0;
     if (gController == this) gController = nullptr;
-    wakeAllIoWaitersLocked();
+    for (uint32_t i = 0; i < numIoQueues; ++i) {
+      if (channels[i].lock) wakeAllIoWaitersLocked(channels[i]);
+    }
     for (auto &dev : windowDevices) {
       if (dev) {
         dev->terminate();
@@ -2176,7 +2367,8 @@ void TegraNvmeController::stop(IOService *provider) {
         }
       }
     }
-    IOLockUnlock(ioLock);
+    if (lockedAll) releaseAllExclusive();
+    else IOLockUnlock(ioLock);
   }
   IOService::stop(provider);
 }
@@ -2188,11 +2380,16 @@ void TegraNvmeController::free() {
     quiesceLocked();
     if (ioLock) IOLockUnlock(ioLock);
   }
+  for (uint32_t qi = 1U; qi < kMaxIoQueues; ++qi) {
+    freeChannel(channels[qi]);
+  }
+  OSSafeReleaseNULL(channels[0].postDesc);
+  OSSafeReleaseNULL(channels[0].smallDesc);
+  channels[0].postVirt = nullptr;
+  channels[0].smallVirt = nullptr;
   freeQueue(ioQ);
   freeQueue(adminQ);
   OSSafeReleaseNULL(bounceDesc);
-  OSSafeReleaseNULL(postDesc);
-  OSSafeReleaseNULL(smallDesc);
   OSSafeReleaseNULL(prpPoolDesc);
   OSSafeReleaseNULL(scratchDesc);
   OSSafeReleaseNULL(barMap);
@@ -2211,13 +2408,12 @@ bool TegraNvmeController::readWindowBytes(const ShngRootEntry &entry, uint64_t r
     __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
     return false;
   }
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   const bool ok = drained && transferFenceBytesLocked(unixnuFence, entry.offset + relOffset,
                                                       bytes, /*isWrite=*/false, /*fua=*/false,
                                                       dst, /*requireStoreFence=*/false);
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   return ok;
 }
 
@@ -2247,12 +2443,11 @@ bool TegraNvmeController::readVerifiedWindowBytes(const ShngRootEntry &entry, co
 
   uint8_t *snapshot = static_cast<uint8_t *>(IOMalloc(size_t(readLen)));
   if (!snapshot) return false;
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   bool ok = drained && transferFenceBytesLocked(unixnuFence, entry.offset + alignedBegin,
                                                 readLen, false, false, snapshot, false);
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   if (ok) {
     for (uint64_t off = 0; off < span; off += VR_BLOCK_BYTES) {
       const uint64_t blkLen = (span - off < VR_BLOCK_BYTES) ? (span - off) : VR_BLOCK_BYTES;
@@ -2318,30 +2513,32 @@ int TegraNvmeController::readStore(uint64_t rel4k, uint32_t blocks4k, void *dst)
       __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
       return 0;
     }
-    if (bytes <= kSmallDmaBytes) {
-      return ioConcurrentSmall(false, false, absLba, uint32_t(lbaCount), bytes, dst, false) ? 1 : 0;
-    }
-    if (isAligned(reinterpret_cast<uintptr_t>(dst), kNvmePageSize)) {
-      return ioConcurrentZeroCopy(false, false, absLba, uint32_t(lbaCount), bytes, dst, false) ? 1 : 0;
+    bool crossStripe = false;
+    const uint32_t qi = ioQueueForRange(absLba, uint32_t(lbaCount), lbaBytes, numIoQueues, &crossStripe);
+    if (!crossStripe) {
+      if (bytes <= kSmallDmaBytes) {
+        return ioConcurrentSmall(channels[qi], false, false, absLba, uint32_t(lbaCount), bytes, dst, false) ? 1 : 0;
+      }
+      if (isAligned(reinterpret_cast<uintptr_t>(dst), kNvmePageSize)) {
+        return ioConcurrentZeroCopy(channels[qi], false, false, absLba, uint32_t(lbaCount), bytes, dst, false) ? 1 : 0;
+      }
     }
   }
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   const bool ok = drained && storeOpen &&
                   transferFenceBytesLocked(storeFence, rel4k * kShngRootBlockBytes,
                                            bytes, false, false, dst, false);
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   return ok ? 1 : 0;
 }
 
 int TegraNvmeController::readStoreVector(const NativeUfsStoreRun *runs, uint32_t count) {
   if (!online || !storeOpen || !ioLock || !runs || !count) return 0;
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   const bool ok = drained && storeOpen && submitBatchReadLocked(runs, count);
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   return ok ? 1 : 0;
 }
 
@@ -2358,51 +2555,52 @@ int TegraNvmeController::writeStore(uint64_t rel4k, uint32_t blocks4k, const voi
       __atomic_fetch_add(&tegra_nvme_fence_rejects, 1, __ATOMIC_RELAXED);
       return 0;
     }
-    if (!fua && postEnabled && bytes <= kPostSlotBytes) {
-      bool handled = false;
-      const bool ok = postWriteConcurrent(absLba, uint32_t(lbaCount), bytes, src, &handled);
-      if (handled) return ok ? 1 : 0;
-    }
-    if (bytes <= kSmallDmaBytes) {
-      return ioConcurrentSmall(true, fua, absLba, uint32_t(lbaCount), bytes, const_cast<void *>(src), true) ? 1 : 0;
-    }
-    if (isAligned(reinterpret_cast<uintptr_t>(src), kNvmePageSize)) {
-      return ioConcurrentZeroCopy(true, fua, absLba, uint32_t(lbaCount), bytes, const_cast<void *>(src), true) ? 1 : 0;
+    bool crossStripe = false;
+    const uint32_t qi = ioQueueForRange(absLba, uint32_t(lbaCount), lbaBytes, numIoQueues, &crossStripe);
+    if (!crossStripe) {
+      if (!fua && postEnabled && bytes <= kPostSlotBytes) {
+        bool handled = false;
+        const bool ok = postWriteConcurrent(channels[qi], absLba, uint32_t(lbaCount), bytes, src, &handled);
+        if (handled) return ok ? 1 : 0;
+      }
+      if (bytes <= kSmallDmaBytes) {
+        return ioConcurrentSmall(channels[qi], true, fua, absLba, uint32_t(lbaCount), bytes, const_cast<void *>(src), true) ? 1 : 0;
+      }
+      if (isAligned(reinterpret_cast<uintptr_t>(src), kNvmePageSize)) {
+        return ioConcurrentZeroCopy(channels[qi], true, fua, absLba, uint32_t(lbaCount), bytes, const_cast<void *>(src), true) ? 1 : 0;
+      }
     }
   }
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   const bool ok = drained && storeOpen &&
                   transferFenceBytesLocked(storeFence, rel4k * kShngRootBlockBytes,
                                            bytes, /*isWrite=*/true, fua, const_cast<void *>(src),
                                            /*requireStoreFence=*/true);
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   return ok ? 1 : 0;
 }
 
 int TegraNvmeController::syncStore() {
   if (!online || !storeOpen || !ioLock) return 0;
-  IOLockLock(ioLock);
   Sqe sqe = {};
   Cqe cqe = {};
-  const bool drained = acquireExclusiveLocked();
-  const bool ok = drained && storeOpen && !ioTable.postFailed &&
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
+  const bool ok = drained && storeOpen && !anyPostFailed() &&
                   encodeFlushSqe(ioQ.nextCid++, nsid, &sqe) &&
                   submitAndPollLocked(ioQ, sqe, &cqe);
-  if (drained) releaseExclusiveLocked();
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   if (ok) __atomic_fetch_add(&tegra_nvme_flushes, 1, __ATOMIC_RELAXED);
-  IOLockUnlock(ioLock);
   return ok ? 1 : 0;
 }
 
 unsigned TegraNvmeController::gptCheck() {
   if (!online || !ioLock) return 1U;
-  IOLockLock(ioLock);
-  const bool drained = acquireExclusiveLocked();
+  const bool drained = acquireAllExclusive();
+  if (drained) ioQ = channels[0].q;
   const unsigned rc = drained ? checkGptIntactLocked() : 1U;
-  if (drained) releaseExclusiveLocked();
-  IOLockUnlock(ioLock);
+  if (drained) { channels[0].q = ioQ; releaseAllExclusive(); }
   return rc;
 }
 

@@ -96,6 +96,8 @@ static constexpr uint8_t kAdminCmdCreateIoSq = 0x01U;
 static constexpr uint8_t kAdminCmdDeleteIoCq = 0x04U;
 static constexpr uint8_t kAdminCmdCreateIoCq = 0x05U;
 static constexpr uint8_t kAdminCmdIdentify = 0x06U;
+static constexpr uint8_t kAdminCmdSetFeatures = 0x09U;
+static constexpr uint8_t kFeatureNumQueues = 0x07U;
 
 static constexpr uint8_t kNvmCmdFlush = 0x00U;
 static constexpr uint8_t kNvmCmdWrite = 0x01U;
@@ -320,6 +322,21 @@ inline bool encodeCreateIoSqSqe(uint16_t cid, uint16_t qid, uint16_t cqid, uint1
   out->cdw10 = (uint32_t(depth - 1U) << 16) | uint32_t(qid);
   out->cdw11 = (uint32_t(cqid) << 16) | kQueueFlagPc;
   return true;
+}
+
+inline bool encodeSetFeaturesNumQueuesSqe(uint16_t cid, uint16_t reqSqs, uint16_t reqCqs, Sqe *out) {
+  if (!out || !reqSqs || !reqCqs) return false;
+  memset(out, 0, sizeof(*out));
+  out->opcode = kAdminCmdSetFeatures;
+  out->cid = cid;
+  out->cdw10 = kFeatureNumQueues;
+  out->cdw11 = (uint32_t(reqCqs - 1U) << 16) | uint32_t(reqSqs - 1U);
+  return true;
+}
+
+inline void decodeNumQueuesResult(uint32_t cdw0, uint16_t *outSqs, uint16_t *outCqs) {
+  if (outSqs) *outSqs = uint16_t((cdw0 & 0xffffU) + 1U);
+  if (outCqs) *outCqs = uint16_t(((cdw0 >> 16) & 0xffffU) + 1U);
 }
 
 inline bool encodeFlushSqe(uint16_t cid, uint32_t nsid, Sqe *out) {
@@ -1238,9 +1255,25 @@ inline bool translateAdtArmIoReg(const uint8_t *regBytes, size_t regLen,
 // Unified concurrent I/O slot table (shared by posted write-back writes and concurrent
 // foreground reads/writes on ioQ). Tracks LBA ranges so non-overlapping reads/writes run
 // concurrently in hardware (up to kIoQueueDepth), while overlapping posted writes order safely.
-static constexpr uint32_t kPostSlots = 8U;
+static constexpr uint32_t kMaxIoQueues = 4U;
+static constexpr uint32_t kPostSlots = 4U; // per I/O queue (4 x 4 x 256 KiB = 4 MiB total)
 static constexpr uint32_t kPostSlotBytes = 256U * 1024U;
 static constexpr uint32_t kSmallDmaBytes = 16U * 1024U;
+static constexpr uint32_t kStripeShift512 = 9U; // 256 KiB stripe on 512 B LBAs
+
+inline uint32_t ioQueueForRange(uint64_t absLba, uint32_t lbaCount, uint32_t lbaBytes,
+                                uint32_t numQueues, bool *outCrossStripe) {
+  if (outCrossStripe) *outCrossStripe = false;
+  if (numQueues <= 1U || !lbaCount) return 0U;
+  const uint32_t shift = (lbaBytes == 4096U) ? 6U : kStripeShift512;
+  const uint64_t b0 = absLba >> shift;
+  const uint64_t b1 = (absLba + uint64_t(lbaCount - 1U)) >> shift;
+  if (b0 != b1) {
+    if (outCrossStripe) *outCrossStripe = true;
+    return 0U;
+  }
+  return uint32_t(b0 % uint64_t(numQueues));
+}
 
 struct IoSlotTable {
   struct Slot {
@@ -1347,8 +1380,8 @@ struct IoSlotTable {
       } else {
         s.submitted = false;
         --submittedCount;
-        s.done = true;
         s.ok = ok;
+        __atomic_store_n(&s.done, true, __ATOMIC_RELEASE);
       }
       return true;
     }
@@ -1373,8 +1406,8 @@ struct IoSlotTable {
         s = {};
       } else {
         s.submitted = false;
-        s.done = true;
         s.ok = false;
+        __atomic_store_n(&s.done, true, __ATOMIC_RELEASE);
       }
     }
     submittedCount = 0;

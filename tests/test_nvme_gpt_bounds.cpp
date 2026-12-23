@@ -701,6 +701,26 @@ void testIoSlotTable() {
   printf("PASS: testIoSlotTable\n");
 }
 
+void testMultiQueueRoutingAndSetFeatures() {
+  Sqe sqe = {};
+  assert(encodeSetFeaturesNumQueuesSqe(7, 4, 4, &sqe));
+  assert(sqe.opcode == kAdminCmdSetFeatures && sqe.cid == 7 && sqe.cdw10 == kFeatureNumQueues);
+  assert(sqe.cdw11 == ((3U << 16) | 3U));
+  assert(!encodeSetFeaturesNumQueuesSqe(1, 0, 4, &sqe));
+  uint16_t sqs = 0, cqs = 0;
+  decodeNumQueuesResult((7U << 16) | 3U, &sqs, &cqs);
+  assert(sqs == 4 && cqs == 8);
+
+  bool cross = false;
+  assert(ioQueueForRange(0, 512, 512, 4, &cross) == 0 && !cross);
+  assert(ioQueueForRange(512, 512, 512, 4, &cross) == 1 && !cross);
+  assert(ioQueueForRange(1024, 512, 512, 4, &cross) == 2 && !cross);
+  assert(ioQueueForRange(1536, 512, 512, 4, &cross) == 3 && !cross);
+  assert(ioQueueForRange(508, 8, 512, 4, &cross) == 0 && cross); // crosses 512-sector boundary
+  assert(ioQueueForRange(0, 1024, 512, 1, &cross) == 0 && !cross);
+  printf("PASS: testMultiQueueRoutingAndSetFeatures\n");
+}
+
 } // namespace
 
 int main() {
@@ -712,6 +732,7 @@ int main() {
   testVrootBundleAndShngRootV2();
   testPcieC4GuardsAndBar0();
   testIoSlotTable();
+  testMultiQueueRoutingAndSetFeatures();
   printf("ALL TESTS PASSED\n");
   return 0;
 }

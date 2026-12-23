@@ -1884,7 +1884,7 @@ bool TegraNvmeController::initController() {
 
   uint32_t concArg = 1;
   uint32_t postArg = 1;
-  uint32_t reqQArg = kMaxIoQueues;
+  uint32_t reqQArg = 1U; // Default to 1 rock-solid queue (Boot #92b: +31% seq write, 0 EIO); opt-in 2..4 via boot-arg.
   PE_parse_boot_argn("tegra-nvme-conc", &concArg, sizeof(concArg));
   PE_parse_boot_argn("tegra-nvme-post", &postArg, sizeof(postArg));
   PE_parse_boot_argn("tegra-nvme-queues", &reqQArg, sizeof(reqQArg));

@@ -2325,7 +2325,8 @@ bool TegraNvmeController::start(IOService *provider) {
 
   IOLockLock(ioLock);
   const bool ok = initController() && discoverGptAndFence() && loadManifest();
-  if (!ok) quiesceLocked();
+  if (ok) channels[0].q = ioQ; // sync queue cursors after GPT/manifest reads completed on ioQ
+  else quiesceLocked();
   IOLockUnlock(ioLock);
   if (!ok) return false;
 
